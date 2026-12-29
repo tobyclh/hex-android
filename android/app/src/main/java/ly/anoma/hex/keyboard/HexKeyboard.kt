@@ -208,7 +208,7 @@ class HexKeyboard : InputMethodService() {
     // Labs › Keyboard › Hardware keyboard: the dictation shortcut's Space is down, so its repeats are swallowed even
     // once the modifier is let go first, and whether this press started a dictation that its release finishes (Hold
     // the shortcut to talk).
-    private var shortcutDown = false
+    private var shortcutDown = KeyEvent.KEYCODE_UNKNOWN
     private var shortcutHolds = false
     private fun watchClipboard() {
         val watch = viewing && feedback.keyboardTools && bar == null
@@ -280,6 +280,9 @@ class HexKeyboard : InputMethodService() {
         contentResolver.registerContentObserver(UserDictionary.Words.CONTENT_URI, true, dictionaryChanged)
         capture = MicCapture(applicationContext, LocalSpeech(applicationContext), DictationPlace.Keyboard, update = ::showStatus, meter = ::showLevel,
             insert = ::commitSpeech)
+        capture.preview = { text ->
+            bar?.status(SpeechPhase.Listening, text) ?: view?.preview(text)
+        }
         // The lab off is the keyboard it always was: never touch the system's subtype list for it.
         if (feedback.voiceOnly) VoiceOnly.setEnabled(this, true)
         collapsed = opensCollapsed()
@@ -618,10 +621,15 @@ class HexKeyboard : InputMethodService() {
      * email or number field, a terminal's, or one that asks not to be learned from. Nothing read is kept or logged. */
     private fun dictationOptions(): SpeechOptions {
         val options = preferences.options(nextEnglish)
-        if (!preferences.fieldWords) return options
         val editor = currentInputEditorInfo ?: return options
         val kind = FieldTyping.of(editor.inputType, editor.imeOptions)
-        if (!FieldWords.allowed(kind.secure, kind.words, kind.keyEvents, kind.learns)) return options
+        if (kind.secure || !kind.learns) return options
+        val supplied = runCatching {
+            editor.extras?.getStringArrayList("ly.anoma.hex.DICTATION_TERMS")?.take(32)
+                ?.filter { it.length in 2..64 && it.all { c -> c.isLetterOrDigit() || c in " .+#_-" } }
+        }.getOrNull().orEmpty()
+        if (!preferences.fieldWords || !FieldWords.allowed(kind.secure, kind.words, kind.keyEvents, kind.learns))
+            return options.withFieldHints(supplied)
         val ic = currentInputConnection ?: return options
         // Each read waits on the app's main thread (up to 2 s) before the microphone opens, so the selection is asked
         // for only while the one the field last reported is unknown or not empty, as KeyboardEngine does.
@@ -632,7 +640,7 @@ class HexKeyboard : InputMethodService() {
             ic.getTextAfterCursor(FieldWords.AFTER, 0)?.toString())
         // German capitalizes every noun, so a capital alone says nothing about a name there.
         val capitals = DictationLanguage.German !in options.languages
-        return options.withFieldHints(FieldWords.extract(text, options.recognitionHints, capitals))
+        return options.withFieldHints(supplied + FieldWords.extract(text, options.recognitionHints, capitals))
     }
     internal fun beginSpeech(): Boolean {
         if (engine.secure || currentInputConnection == null || !capture.canStart ||
@@ -759,7 +767,8 @@ class HexKeyboard : InputMethodService() {
         val signed = if (own) null else Signature.append(text, preferences.signatureText, preferences.signature,
             preferences.signatureSameLine)
         engine.insertDictation(signed ?: text, if (options.translate) "en" else options.spoken.code, signed != null,
-            heard, options.learnFixes && preferences.learnFixes && !options.translate)
+            heard, options.learnFixes && preferences.learnFixes && !options.translate && options.beforeEdit == null,
+            if (signed == null) options.beforeEdit else null)
     }
 
     /** A dictation whose field went away, held in memory only for [KEPT_MS], never written to disk, the clipboard or a
@@ -814,7 +823,7 @@ class HexKeyboard : InputMethodService() {
         viewing = false; watchClipboard()
         taken.clear()
         // The chord's Space may lift elsewhere: a later plain Space must neither be swallowed nor finish a dictation.
-        shortcutDown = false; shortcutHolds = false
+        shortcutDown = KeyEvent.KEYCODE_UNKNOWN; shortcutHolds = false
         clearInline(); view?.reset(); view?.cancelGestures(); engine.leave(); nextEnglish = null
         if (fieldGone) capture.leave() else finishSpeech()
         if (kept?.offered == true) { dropKept(); view?.notice(null) }
@@ -838,11 +847,11 @@ class HexKeyboard : InputMethodService() {
         // correct, letters, spaces and marks are typed through its own model; every other key stays the app's. The
         // lab off, no key is looked at.
         if (keysOfHardwareKeyboard()) {
-            if (shortcutDown && keyCode == KeyEvent.KEYCODE_SPACE && event.repeatCount > 0) return true
+            if (shortcutDown == keyCode && keyCode != KeyEvent.KEYCODE_UNKNOWN && event.repeatCount > 0) return true
             when (HardwareKeyboard.action(keyCode, event.metaState, event.unicodeChar, feedback.hardwareShortcut)) {
                 HardwareKeyboard.Action.Dictate -> {
                     if (event.repeatCount == 0) {
-                        shortcutDown = true
+                        shortcutDown = keyCode
                         shortcutHolds = when (capture.phase) {
                             SpeechPhase.Idle, SpeechPhase.Transcribing -> beginSpeech() && feedback.hardwareShortcutHold
                             SpeechPhase.Opening, SpeechPhase.Listening -> { finishSpeech(); false }
@@ -875,8 +884,8 @@ class HexKeyboard : InputMethodService() {
             if (event.isTracking && !event.isCanceled) leaveEmojiSearch()
             return true
         }
-        if (keyCode == KeyEvent.KEYCODE_SPACE && shortcutDown) {
-            shortcutDown = false
+        if (keyCode != KeyEvent.KEYCODE_UNKNOWN && keyCode == shortcutDown) {
+            shortcutDown = KeyEvent.KEYCODE_UNKNOWN
             // Hold the shortcut to talk: held past the hold delay, letting go finishes; a tap stays hands-free.
             if (shortcutHolds && HardwareShortcut.held(event.eventTime - event.downTime,
                     feedback.holdSpaceMillis(ViewConfiguration.getLongPressTimeout().toLong()))) finishSpeech()

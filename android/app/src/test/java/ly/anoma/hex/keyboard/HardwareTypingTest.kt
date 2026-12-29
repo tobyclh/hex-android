@@ -264,4 +264,23 @@ class HardwareTypingTest {
         // The same field with no flags does read words and corrections.
         assertTrue(Harness().engine.hardwareTyping)
     }
+
+    @Test fun undoSemanticEditBeforeRemovingDictation() {
+        val h = Harness()
+        h.engine.insertDictation("Check Spinny.", "en", original = "Check spinning.")
+        assertEquals("Check Spinny.", h.editor.text.toString())
+        h.engine.undoDictation()
+        assertEquals("Check spinning.", h.editor.text.toString())
+        h.engine.undoDictation()
+        assertEquals("", h.editor.text.toString())
+    }
+
+    @Test fun neverOverwriteUserTypingWithOriginal() {
+        val h = Harness()
+        h.engine.insertDictation("Wait.", "en", original = "Wait a minute.")
+        assertTrue(h.editor.commit("x"))
+        val edited = h.editor.text.toString()
+        h.engine.undoDictation()
+        assertEquals(edited, h.editor.text.toString())
+    }
 }

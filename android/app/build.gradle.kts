@@ -99,7 +99,7 @@ check(feedbackKey.isEmpty() || Regex("bh_pub_[0-9a-f]{64}").matches(feedbackKey)
 android {
     namespace = "ly.anoma.hex"
     compileSdk = 36
-    ndkVersion = "27.2.12479018"
+    ndkVersion = "27.0.12077973"
 
     defaultConfig {
         applicationId = "ly.anoma.hex"
@@ -135,7 +135,7 @@ android {
         }
     }
     buildTypes {
-        debug { buildConfigField("boolean", "DIAGNOSTICS", "true") }
+        debug { applicationIdSuffix = ".holiday"; buildConfigField("boolean", "DIAGNOSTICS", "true") }
         release {
             isDebuggable = false
             isJniDebuggable = false
@@ -245,3 +245,14 @@ dependencies {
     implementation("androidx.emoji2:emoji2-emojipicker:1.7.0")
     testImplementation("junit:junit:4.13.2")
 }
+
+// Separate from Whisper's ggml, which uses a different revision.
+val holidayNative by tasks.registering(Exec::class) {
+    workingDir(rootProject.projectDir)
+    commandLine("bash", "cleanup/build.sh")
+    inputs.file(rootProject.file("app/src/main/cpp/ggml-no-debugger.patch"))
+    inputs.files(rootProject.fileTree("cleanup") { include("*.cpp", "CMakeLists.txt", "build.sh") })
+    outputs.file(layout.buildDirectory.file("holidayJni/arm64-v8a/libholiday.so"))
+}
+android.sourceSets["debug"].jniLibs.srcDir(layout.buildDirectory.dir("holidayJni"))
+tasks.matching { it.name == "mergeDebugJniLibFolders" }.configureEach { dependsOn(holidayNative) }

@@ -412,6 +412,7 @@ internal fun HexSettings(setup: Setup, speech: SpeechPreferences, typing: Typing
                                 listening -> R.string.settings_translate_heard
                                 else -> R.string.settings_translate_detail
                             }), translate, noteLines = 3) { speech.translation = it }
+                            if (BuildConfig.DEBUG) { Rule(); HolidaySettings() }
                             Rule(); Toggle(stringResource(R.string.settings_clean),
                                 stringResource(if (cleanAvailable) R.string.settings_clean_detail else R.string.settings_clean_unavailable),
                                 clean && cleanAvailable, enabled = cleanAvailable) { speech.clean = it }

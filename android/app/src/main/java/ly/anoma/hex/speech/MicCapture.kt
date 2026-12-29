@@ -141,6 +141,8 @@ internal class MicCapture(
     /** Speech began in a recording started with a [SpeechEnd] (Labs › Dictation › Speech recognizer for apps). */
     private val speaking: () -> Unit = {},
 ) {
+    var preview: ((String) -> Unit)? = null
+    private val pendingPreview = java.util.concurrent.atomic.AtomicBoolean()
     private class Ticket(val options: SpeechOptions, val field: Int, val end: SpeechEnd?, val audio: Context?) {
         val job = jobs.incrementAndGet()
         @Volatile var finish = false
@@ -344,7 +346,12 @@ internal class MicCapture(
                 when (val text = heard.text?.let { SpokenText.format(it, options) }) {
                     null -> complete(ticket, "Couldn’t transcribe. Try again.", failed = true)
                     "" -> complete(ticket, "No speech heard")
-                    else -> complete(ticket, dictationNote(note, heard.note), text, heard.text, options)
+                    else -> {
+                        val edited = if (!ticket.cancelled && (place == DictationPlace.Keyboard || place == DictationPlace.Home))
+                            Holiday.apply(context, text, options) else text
+                        complete(ticket, dictationNote(note, heard.note), edited, heard.text,
+                            if (edited == text) options else options.copy(beforeEdit = text))
+                    }
                 }
             } catch (_: UnsatisfiedLinkError) {
                 complete(ticket, "Speech model unavailable", failed = true)
@@ -366,7 +373,8 @@ internal class MicCapture(
         val block = rate / 25
         val minBuffer = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
         check(minBuffer > 0)
-        val pcm = ShortArray(rate * 60)
+        val longForm = ly.anoma.hex.BuildConfig.DEBUG && (place == DictationPlace.Keyboard || place == DictationPlace.Home)
+        val pcm = ShortArray(rate * if (longForm) 180 else 60)
         val audioManager = context.getSystemService(AudioManager::class.java)
         val focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
             .setAudioAttributes(AudioAttributes.Builder()
@@ -388,6 +396,8 @@ internal class MicCapture(
         var voiced = 0
         val edges = SpeechEdges(rate)
         var lastUpdate = 0L
+        val live = place == DictationPlace.Keyboard && Holiday.prefs(context).getBoolean("preview", false)
+        var nextPreview = rate * 2
         var recordingStarted = 0L
         val silence = Silenced(rate)
         var silenced = false
@@ -449,6 +459,27 @@ internal class MicCapture(
                 if (rms > .004) voiced += n
                 edges.block(count, n, rms > .004)
                 count += n
+                // One bounded window in flight, on the same decoder queue. Never commit partial text.
+                if (live && count >= nextPreview && voiced > rate / 4 && !ticket.finish &&
+                    pendingPreview.compareAndSet(false, true)) {
+                    nextPreview = count + rate * 2
+                    val chunk = pcm.copyOfRange(maxOf(0, count - rate * 8), count)
+                    try {
+                        transcriber.execute {
+                            try {
+                                if (!ticket.cancelled && !ticket.finish) {
+                                    val partial = recognizer.decode(chunk, chunk.size, ticket.options, jobs.incrementAndGet()).text
+                                    if (!partial.isNullOrBlank()) main.post {
+                                        if (active === ticket && !ticket.cancelled && !ticket.finish && !ticket.left &&
+                                            phase == SpeechPhase.Listening) preview?.invoke(partial.takeLast(120))
+                                    }
+                                }
+                            } catch (_: Exception) { /* Final decode still owns the result. */ }
+                            catch (_: UnsatisfiedLinkError) { /* Final decode reports unavailable models. */ }
+                            finally { pendingPreview.set(false) }
+                        }
+                    } catch (_: java.util.concurrent.RejectedExecutionException) { pendingPreview.set(false) }
+                }
                 val end = ticket.end
                 if (end != null) {
                     if (!spoke && edges.first >= 0) {
@@ -500,6 +531,6 @@ internal class MicCapture(
         val padded = maxOf(kept, rate + rate / 10)
         val trimmed = ShortArray(padded)
         pcm.copyInto(trimmed, 0, span.first, span.last + 1)
-        transcribe(ticket, trimmed, padded, if (count == pcm.size) "Stopped at 1 minute" else null)
+        transcribe(ticket, trimmed, padded, if (count < pcm.size) null else if (longForm) "Stopped at 3 minutes" else "Stopped at 1 minute")
     }
 }

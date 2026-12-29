@@ -16,6 +16,7 @@ internal enum class HardwareShortcut(val key: String) {
     CtrlShiftSpace("ctrlShiftSpace"),
     /** Shift+Space alone: no Ctrl, Alt or Meta. */
     ShiftSpace("shiftSpace"),
+    AltD("altD"),
     /** No chord: dictation starts from the strip's Hex key only. */
     Off("off");
 
@@ -24,6 +25,7 @@ internal enum class HardwareShortcut(val key: String) {
         CtrlSpace -> R.string.hardware_shortcut_ctrl_space
         CtrlShiftSpace -> R.string.hardware_shortcut_ctrl_shift_space
         ShiftSpace -> R.string.hardware_shortcut_shift_space
+        AltD -> R.string.hardware_shortcut_alt_d
         Off -> R.string.hardware_shortcut_off
     }
 
@@ -32,8 +34,12 @@ internal enum class HardwareShortcut(val key: String) {
         if (this == Off) context.getString(R.string.keyboard_hint_hardware_tap)
         else context.getString(R.string.keyboard_hint_hardware, context.getString(label))
 
-    /** Whether [keyCode] with [metaState] is this chord. Alt and Meta (the Windows or Command key) never are. */
+    /** Whether [keyCode] with [metaState] is this chord. Alt+D does not capture AltGr. */
     fun matches(keyCode: Int, metaState: Int): Boolean {
+        if (this == AltD) return keyCode == KeyEvent.KEYCODE_D &&
+            metaState and (KeyEvent.META_ALT_ON or KeyEvent.META_ALT_LEFT_ON) != 0 &&
+            metaState and (KeyEvent.META_ALT_RIGHT_ON or KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON or KeyEvent.META_CTRL_RIGHT_ON or
+                KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_LEFT_ON or KeyEvent.META_SHIFT_RIGHT_ON or KeyEvent.META_META_ON or KeyEvent.META_META_LEFT_ON or KeyEvent.META_META_RIGHT_ON) == 0
         if (keyCode != KeyEvent.KEYCODE_SPACE || metaState and (KeyEvent.META_ALT_ON or KeyEvent.META_META_ON) != 0)
             return false
         val ctrl = metaState and (KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON or KeyEvent.META_CTRL_RIGHT_ON) != 0
@@ -43,7 +49,7 @@ internal enum class HardwareShortcut(val key: String) {
             CtrlSpace -> ctrl
             CtrlShiftSpace -> ctrl && shift
             ShiftSpace -> shift && !ctrl
-            Off -> false
+            AltD, Off -> false
         }
     }
 

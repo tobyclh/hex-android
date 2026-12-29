@@ -221,7 +221,7 @@ internal class KeyboardEngine(
         private set
     // Undo dictation, as iPhone Hex's: the dictation just inserted and the text after it then, offered
     // back until the next edit, 12 s, or the cursor leaving its end, so the chip never does nothing.
-    private data class Dictated(val text: String, val after: String)
+    private data class Dictated(val text: String, val after: String, val original: String?)
     private var dictated: Dictated? = null
     private val dropDictation = Runnable { offerUndo(null) }
     private val continuation = DictationContinuation()
@@ -1235,7 +1235,7 @@ internal class KeyboardEngine(
      * signature while the signed text is still right before the cursor, so it is never lowercased or
      * spaced onto the signature line. */
     fun insertDictation(text: String, language: String?, signature: Boolean = false, heard: String? = null,
-                        learn: Boolean = false) {
+                        learn: Boolean = false, original: String? = null) {
         if (!target.connected) return
         endComposing()
         val before = if (secure) null else target.before(maxOf(64, continuation.reach))
@@ -1263,7 +1263,8 @@ internal class KeyboardEngine(
         if (result.isNotEmpty() && commitToTarget(result)) {
             adaptive?.forget()
             continuation.record(if (signature) result else null)
-            if (!secure) offerUndo(Dictated(result, target.after(16).orEmpty()))
+            if (!secure) offerUndo(Dictated(result, target.after(16).orEmpty(),
+                original?.let { dictationInsertion(it, before, after?.firstOrNull(), standalone) }))
             val words = DictationText.words(result).size
             // A signed dictation carries a line Hex added, not just what was said: it is never tracked.
             if (learn && !signature && heard != null && !secure && wordField && !keyEventEditor && learnsTyping &&
@@ -1315,13 +1316,14 @@ internal class KeyboardEngine(
         return true
     }
 
-    /** Undo dictation: the last dictation goes, if it is still right before the cursor with nothing selected. */
+    /** Restore the pre-edit text first, then allow undoing the entire dictation at the same cursor. */
     fun undoDictation() {
         val d = dictated ?: return
         offerUndo(null)
-        if (undoable(d) && replace(d.text, "")) {
+        if (undoable(d) && replace(d.text, d.original.orEmpty())) {
             tracker.undone()
             resetTyping(); clearSpaces(); showPredictions(before())
+            d.original?.let { offerUndo(Dictated(it, d.after, null)) }
         }
     }
     private fun undoable(d: Dictated): Boolean {

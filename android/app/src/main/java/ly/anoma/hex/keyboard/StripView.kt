@@ -108,6 +108,19 @@ internal class StripView(context: Context, private val ime: HexKeyboard, private
 
     private val well = FrameLayout(context)
     private val scope = DotScopeView(context)
+    private val transcript = TextView(context).apply {
+        setTextColor(color(R.color.ink))
+        textSize = 14f
+        gravity = Gravity.CENTER_VERTICAL
+        setSingleLine()
+        ellipsize = TextUtils.TruncateAt.START
+        visibility = GONE
+    }
+    fun preview(text: String) {
+        scope.visibility = GONE
+        transcript.text = text
+        transcript.visibility = VISIBLE
+    }
     private val cancelKey = FrameLayout(context)
     private val hexKey = FrameLayout(context)
     private val hexFace = View(context)
@@ -253,6 +266,7 @@ internal class StripView(context: Context, private val ime: HexKeyboard, private
 
         well.background = shape(color(R.color.sheet), pill / 2f)
         well.clipToOutline = true
+        well.addView(transcript, LayoutParams(-1, -1).apply { marginStart = dp(10); marginEnd = dp(10) })
         well.addView(scope, LayoutParams(-1, -1).apply { marginStart = dp(10); marginEnd = dp(10) })
         // TalkBack says "Recording" as the bar appears and "Transcribing" when it changes (a live region:
         // a pane title would stay behind as the keyboard window's name).
@@ -536,6 +550,11 @@ internal class StripView(context: Context, private val ime: HexKeyboard, private
     /** Shows [phase]'s strip; [note] says [hint] is a dictation's note. The caller has already closed the menu if
      * dictation is running. */
     fun status(phase: SpeechPhase, hint: String, menuVisible: Boolean, note: Boolean = false) {
+        if (phase != SpeechPhase.Listening) {
+            transcript.text = ""
+            transcript.visibility = GONE
+            scope.visibility = VISIBLE
+        }
         this.hint = hint
         noting = note && phase == SpeechPhase.Idle
         val wasIdle = idleRow.visibility == VISIBLE

@@ -22,6 +22,7 @@ internal class KeyboardView(context: Context, private val ime: HexKeyboard, val 
     /** The rows' height these keys were built at (Settings › Keyboard › Height, or Labs › Keyboard › Custom height,
      * on this screen). */
     private val size = KeySize.of(resources, ime.feedback.heightShare)
+    fun preview(text: String) = strip.preview(text)
     private val strip = StripView(context, ime, this, compact)
     private val keys = KeyPlaneView(context, ime, this, feedback, size)
     private val menu: SpeechMenu

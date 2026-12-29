@@ -328,6 +328,7 @@
     <string name="hardware_shortcut">Dictation shortcut</string>
     <string name="hardware_shortcut_detail">The keys that start and stop a dictation. Ctrl+Space is also Android\'s shortcut for switching keyboards, so pick another to keep that</string>
     <string name="hardware_shortcut_ctrl_space">Ctrl+Space</string>
+    <string name="hardware_shortcut_alt_d">Alt+D</string>
     <string name="hardware_shortcut_ctrl_shift_space">Ctrl+Shift+Space</string>
     <string name="hardware_shortcut_shift_space">Shift+Space</string>
     <string name="hardware_shortcut_off">None</string>
