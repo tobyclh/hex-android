@@ -15,6 +15,7 @@ internal class QwenSession @JvmOverloads constructor(private val fast: Boolean =
     private var pass = 0
     private var fragmentAt = -1
     private var previewThrough = 0
+    internal var nowNanos: () -> Long = System::nanoTime
 
     private fun infer(chunk: ShortArray, first: Int, partial: Boolean, kind: String): String? {
         val id = ++pass
@@ -107,6 +108,7 @@ internal class QwenSession @JvmOverloads constructor(private val fast: Boolean =
 
     fun update(pcm: ShortArray, final: Boolean): String? {
         if (pcm.size < offset) return null
+        val started = nowNanos()
         val previous = offset
         // A fixed loudness cutoff can split quiet speech into apparent pauses.
         // With Silero available, reserve the energy shortcut for near-digital silence.
@@ -143,7 +145,8 @@ internal class QwenSession @JvmOverloads constructor(private val fast: Boolean =
             // progress after one new phrase instead of holding the editor for
             // the whole backlog. Never move a displayed preview backwards.
             if (!final && boundaries != null && written.size > before &&
-                end > previewThrough && pcm.size - offset >= 3 * rate) {
+                end > previewThrough && (pcm.size - offset >= 3 * rate ||
+                    pcm.size - offset >= rate * 5 / 4 && nowNanos() - started >= 1_000_000_000L)) {
                 previewThrough = end
                 trace?.invoke("yield_phrase end=$end remaining=${pcm.size - offset}")
                 return written.joinToString(" ")

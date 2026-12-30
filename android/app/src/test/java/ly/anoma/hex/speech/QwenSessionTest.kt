@@ -4,6 +4,45 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class QwenSessionTest {
+    @Test fun slowSealPublishesBeforeAnotherPassEvenWithAShortTail() {
+        val rate = QwenSession.rate
+        val audio = ShortArray(rate * 6) { 50 }
+        for (delay in listOf(999_999_999L, 1_000_000_000L)) {
+            var clock = 0L
+            val session = QwenSession { chunk, _ ->
+                clock += delay
+                if (chunk.size == rate * 4) "First." else "Next."
+            }
+            session.detector = { _, _ -> true }
+            session.nowNanos = { clock }
+            session.boundaries = { _, _ -> intArrayOf(0, 7 * rate / 2, 9 * rate / 2, 6 * rate) }
+            assertEquals(if (delay < 1_000_000_000L) "First. Next." else "First.", session.update(audio, false))
+            assertEquals("First. Next.", session.update(audio, true))
+        }
+    }
+
+    @Test fun slowSealCannotRetractANewerDisplayedDraft() {
+        val rate = QwenSession.rate
+        val audio = ShortArray(rate * 6) { 50 }
+        var clock = 0L
+        val session = QwenSession { chunk, _ ->
+            clock += 2_000_000_000L
+            when (chunk.size) {
+                rate * 5 -> "First. Ne"
+                rate * 4 -> "First."
+                else -> "Next."
+            }
+        }
+        session.detector = { _, _ -> true }
+        session.nowNanos = { clock }
+        session.boundaries = { pcm, _ ->
+            if (pcm.size == rate * 5) intArrayOf(0, pcm.size)
+            else intArrayOf(0, 7 * rate / 2, 9 * rate / 2, 6 * rate)
+        }
+        assertEquals("First. Ne", session.update(audio.copyOf(rate * 5), false))
+        assertEquals("First. Next.", session.update(audio, false))
+    }
+
     @Test fun speechIntervalsRecoverAPauseBetweenSnapshotsWithoutDroppingQuietWords() {
         val rate = QwenSession.rate
         val pcm = ShortArray(rate * 7) { if (it < rate * 3 + rate / 2) 45 else 60 }
