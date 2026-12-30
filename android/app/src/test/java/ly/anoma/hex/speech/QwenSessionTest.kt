@@ -4,6 +4,27 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class QwenSessionTest {
+    @Test fun quietSpeechGetsLiveAndFinalDecodesWithoutAnEnergySpike() {
+        val audio = ShortArray(37120) { if (it % 2 == 0) 56 else -56 }
+        val session = QwenSession { chunk, _ ->
+            assertArrayEquals(audio, chunk)
+            "A quiet sentence."
+        }
+        session.detector = { _, _ -> true }
+        assertEquals("A quiet sentence.", session.update(audio, false))
+        assertEquals("A quiet sentence.", session.update(audio, true))
+        assertFalse(session.confirmedSilence)
+    }
+
+    @Test fun nearDigitalSilenceCannotTriggerFallback() {
+        val session = QwenSession { _, _ -> error("decoded silence") }
+        session.detector = { _, _ -> error("unnecessary VAD") }
+        val silence = ShortArray(48000) { 2 }
+        assertNull(session.update(silence, false))
+        assertNull(session.update(silence, true))
+        assertTrue(session.confirmedSilence)
+    }
+
     @Test fun noisySilenceNeverReachesTheDecoderOrTriggersAlternateAsr() {
         val noise = ShortArray(QwenSession.block + 64000) { 175 }
         val session = QwenSession { _, _ -> error("decoded noise") }

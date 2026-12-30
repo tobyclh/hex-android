@@ -56,11 +56,11 @@ internal class DotScopeView(context: Context) : View(context) {
         tick++
         if (prompt !== shown) {
             // A continuation changes the tail. Keep the leading terms in motion.
-            if (shown?.text.isNullOrEmpty()) firstTick = tick
+            if (shown?.number == 0 || shown?.text.isNullOrEmpty()) firstTick = tick
             shown = prompt
             line = when {
                 prompt == null -> null
-                prompt.number == 0 -> context.getString(R.string.qwen_waiting_for_prompt)
+                prompt.number == 0 -> prompt.text.ifEmpty { context.getString(R.string.qwen_listening) }
                 prompt.text.isEmpty() -> context.getString(R.string.qwen_no_prompt)
                 else -> prompt.text
             }
@@ -99,7 +99,7 @@ internal class DotScopeView(context: Context) : View(context) {
         val text = line
         // This is the live audio meter. Its clock is the incoming sample,
         // independent of the system transition animation duration scale.
-        val animate = !shown?.text.isNullOrEmpty()
+        val animate = shown?.number != 0 && !shown?.text.isNullOrEmpty()
         // The recorder posts roughly every 80 ms. Interpolate just this step so
         // neither the wave nor the words drift on their own if capture stalls.
         val phase = if (animate)

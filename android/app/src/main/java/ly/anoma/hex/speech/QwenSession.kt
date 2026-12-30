@@ -76,15 +76,18 @@ internal class QwenSession @JvmOverloads constructor(private val fast: Boolean =
     fun update(pcm: ShortArray, final: Boolean): String? {
         if (pcm.size < offset) return null
         val previous = offset
+        // A fixed loudness cutoff can split quiet speech into apparent pauses.
+        // With Silero available, reserve the energy shortcut for near-digital silence.
+        val floor = if (detector != null && !fast) 8L else 131L
         val limit = if (fast) 6 * rate else block
         var paused = false
         while (offset < pcm.size) {
-            val gap = if (fast) null else pause(pcm, offset, minOf(pcm.size, offset + limit))
+            val gap = if (fast) null else pause(pcm, offset, minOf(pcm.size, offset + limit), floor)
                 ?: if (!final) quietTail(pcm) else null
             if (gap == null && pcm.size - offset < limit) break
             val end = gap?.first ?: boundary(pcm, offset, limit, if (fast) 2 else 4)
             val chunk = pcm.copyOfRange(offset, end)
-            if (audible(chunk) && containsSpeech(chunk, complete = true)) {
+            if (audible(chunk, floor) && containsSpeech(chunk, complete = true)) {
                 val text = infer(chunk, offset, false, "seal")?.trim()
                 // A failed partial must not disable every later update. Leave the
                 // offset untouched so the next pass can retry the missing audio.
@@ -107,7 +110,10 @@ internal class QwenSession @JvmOverloads constructor(private val fast: Boolean =
         // Leave the tail for the next snapshot or for the final request.
         if (!final && previous != offset && !paused) return written.joinToString(" ").ifBlank { null }
         val tail = pcm.copyOfRange(offset, pcm.size)
-        if (!audible(tail)) return written.joinToString(" ").ifBlank { null }
+        if (!audible(tail, floor)) {
+            if (final && written.isEmpty() && detector != null) confirmedSilence = true
+            return written.joinToString(" ").ifBlank { null }
+        }
         if (!final && tail.size < (if (fast) rate / 2 else rate * 5 / 4)) return written.joinToString(" ").ifBlank { null }
         // Do not feed 10-15 seconds of accumulated background noise into
         // the first preview after a pause. Advance only after a full check.
@@ -137,7 +143,7 @@ internal class QwenSession @JvmOverloads constructor(private val fast: Boolean =
         // A sustained quiet stretch separates utterances. Retain soft consonants on
         // both sides. When speech resumes the next pass starts near that speech,
         // rather than feeding Qwen all the preceding silence again.
-        private fun pause(pcm: ShortArray, start: Int, stop: Int): Pair<Int, Int>? {
+        private fun pause(pcm: ShortArray, start: Int, stop: Int, floor: Long): Pair<Int, Int>? {
             val frame = rate / 50
             val quiet = rate * 12 / 10
             if (stop - start < quiet) return null
@@ -145,7 +151,7 @@ internal class QwenSession @JvmOverloads constructor(private val fast: Boolean =
             for (i in start..stop - frame step frame) {
                 var energy = 0L
                 for (j in i until i + frame) energy += pcm[j].toLong() * pcm[j]
-                if (energy > 131L * 131 * frame) {
+                if (energy > floor * floor * frame) {
                     if (i - since >= quiet) return cut(start, since, i)
                     since = i + frame
                 }
@@ -156,13 +162,13 @@ internal class QwenSession @JvmOverloads constructor(private val fast: Boolean =
         private fun cut(start: Int, since: Int, until: Int): Pair<Int, Int> =
             (if (since == start) start else since + rate / 2) to (until - rate * 3 / 10)
 
-        private fun audible(samples: ShortArray): Boolean {
+        private fun audible(samples: ShortArray, floor: Long): Boolean {
             var energy = 0L
             for (i in samples.indices) {
                 val v = samples[i].toLong()
                 energy += v * v
                 if ((i + 1) % 320 == 0 || i == samples.lastIndex) {
-                    if (energy > 131L * 131 * (i % 320 + 1)) return true
+                    if (energy > floor * floor * (i % 320 + 1)) return true
                     energy = 0
                 }
             }

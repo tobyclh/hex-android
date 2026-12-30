@@ -147,6 +147,7 @@ internal class MicCapture(
     private class Ticket(val options: SpeechOptions, val field: Int, val end: SpeechEnd?, val audio: Context?) {
         val job = jobs.incrementAndGet()
         var session: QwenSession? = null
+        @Volatile var listening: PromptInspector.Pass? = null
         var prose: QwenProse? = null
         fun format(raw: String, fallback: SpeechOptions = options, useProse: Boolean = true): String {
             val qwen = session
@@ -218,7 +219,11 @@ internal class MicCapture(
 
     val activePrompt: PromptInspector.Pass?
         get() = if (phase == SpeechPhase.Listening && ly.anoma.hex.BuildConfig.HOLIDAY)
-            active?.let { QwenSpeech.inspector.promptFor(it.job) } else null
+            active?.let { ticket ->
+                QwenSpeech.inspector.promptFor(ticket.job)?.let {
+                    if (it.number == 0) ticket.listening ?: it else it
+                }
+            } else null
 
     /** [field]: the keyboard's number for the field it is spoken in, handed back with the text. [end]: the recording
      * also stops by itself once the speech ends (null: only ✓ or the 1-minute stop end it). [audio]: the context the
@@ -573,7 +578,15 @@ internal class MicCapture(
                 hasFocus = runCatching {
                     audioManager?.requestAudioFocus(focusRequest) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
                 }.getOrDefault(false)
-                val btComm = runCatching {
+                // Prefer a connected USB microphone to a headset's call channel.
+                val usb = runCatching {
+                    audioManager?.getDevices(AudioManager.GET_DEVICES_INPUTS)?.firstOrNull {
+                        it.type == AudioDeviceInfo.TYPE_USB_DEVICE || it.type == AudioDeviceInfo.TYPE_USB_HEADSET ||
+                            it.type == AudioDeviceInfo.TYPE_USB_ACCESSORY
+                    }
+                }.getOrNull()
+                val usbRequested = usb != null && runCatching { record.setPreferredDevice(usb) }.getOrDefault(false)
+                val btComm = if (usbRequested) null else runCatching {
                     audioManager?.availableCommunicationDevices?.firstOrNull {
                         it.type == AudioDeviceInfo.TYPE_BLE_HEADSET || it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
                     }
@@ -587,7 +600,7 @@ internal class MicCapture(
                     }
                 }
                 record.startRecording()
-                ticket.log?.event("capture_start block=$block live=$live bluetooth=$routedBt")
+                ticket.log?.event("capture_start block=$block live=$live bluetooth=$routedBt usb_requested=$usbRequested")
                 recordingStarted = SystemClock.uptimeMillis()
                 check(record.recordingState == AudioRecord.RECORDSTATE_RECORDING)
                 main.post {
@@ -601,6 +614,9 @@ internal class MicCapture(
                     } else ticket.startPending = false
                 }
             }
+            var lastRoute = -1
+            var checkRouteAt = 0
+            val useVad = ticket.session != null && !ticket.fastLive
             var emptyReads = 0
             while (!ticket.finish && !ticket.cancelled && !silenced && count < pcm.size) {
                 val n = record.read(pcm, count, minOf(block, pcm.size - count), AudioRecord.READ_BLOCKING)
@@ -615,6 +631,23 @@ internal class MicCapture(
                     error("AudioRecord read error: $n")
                 }
                 emptyReads = 0
+                if (count >= checkRouteAt && (ticket.log != null || useVad)) {
+                    checkRouteAt = count + rate
+                    val route = runCatching { record.routedDevice }.getOrNull()
+                    if (route != null && route.id != lastRoute) {
+                        lastRoute = route.id
+                        val kind = when (route.type) {
+                            AudioDeviceInfo.TYPE_BUILTIN_MIC -> "Built-in mic"
+                            AudioDeviceInfo.TYPE_USB_DEVICE, AudioDeviceInfo.TYPE_USB_HEADSET,
+                            AudioDeviceInfo.TYPE_USB_ACCESSORY -> "USB mic"
+                            AudioDeviceInfo.TYPE_BLUETOOTH_SCO, AudioDeviceInfo.TYPE_BLE_HEADSET -> "Bluetooth mic"
+                            AudioDeviceInfo.TYPE_WIRED_HEADSET -> "Wired mic"
+                            else -> "Microphone"
+                        }
+                        ticket.log?.event("input_route sample=$count type=${route.type} id=${route.id} mic=${kind.replace(' ', '_')}")
+                        ticket.listening = PromptInspector.Pass(0, "Listening · $kind", 0)
+                    }
+                }
                 // The start sound and START_GUARD_EXTRA_MS after it are silence to Whisper (0 with the lab off).
                 val muted = startMuteSamples(ticket.startPending, ticket.muteEndsAt, recordingStarted, rate)
                 if (count < muted) pcm.fill(0, count, minOf(count + n, muted))
@@ -627,7 +660,8 @@ internal class MicCapture(
                 edges.block(count, n, rms > .004)
                 count += n
                 // One bounded window in flight, on the same decoder queue. Never commit partial text.
-                if ((ticket.session != null || (live && count <= previewWindow)) && count >= nextPreview && voiced > rate / 4 && !ticket.finish &&
+                if ((ticket.session != null || (live && count <= previewWindow)) && count >= nextPreview &&
+                    (useVad || voiced > rate / 4) && !ticket.finish &&
                     pendingPreview.compareAndSet(false, true)) {
                     val request = "p$count"
                     nextPreview = count + previewStep
@@ -707,7 +741,9 @@ internal class MicCapture(
             complete(ticket, MIC_MUTED_NOTE, failed = true)
             return
         }
-        if (voiced < rate / 10 || count < rate / 4) {
+        // Qwen checks speech on its decoder queue. A quiet mic can deliver a
+        // whole sentence without crossing the legacy Whisper volume threshold.
+        if (count < rate / 4 || (ticket.session == null || ticket.fastLive) && voiced < rate / 10) {
             complete(ticket, "No speech heard")
             return
         }
