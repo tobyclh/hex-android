@@ -207,3 +207,20 @@ the acceptable increase for the candidate. These checks require complete
 pairs. A word error limit also rejects increases in either missing speech
 clips or silent clips with invented words, even if overall WER improves.
 Keep a separate live timing comparison for the keyboard.
+
+### Comparing two APKs
+
+Freeze the first run. Copy its input directory and meta.json to a new
+private run directory, then replay those same files with the candidate
+APK and store the new results.tsv there. Keep the device, model, CPU
+settings and thermal conditions comparable. To benchmark only the short
+prompt, select just those rows from jobs before replaying the candidate.
+
+    python3 "$lab/corpus_report.py" "$RUN" --candidate "$NEW_RUN" --prompt short \
+        --max-rtf-increase-pct 10 --max-wer-increase-pp 1
+
+The example budgets allow 10% extra recognition time and one percentage
+point of additional word error. The comparison checks both directories'
+PCM against the baseline hashes and requires identical prompt files and
+token counts. It uses the baseline listening references for both APKs.
+Run again with `--prompt long` for the larger glossary.

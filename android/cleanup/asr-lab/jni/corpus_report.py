@@ -6,9 +6,11 @@ SOURCE/<original basename>.txt. meta.json maps each raw filename to source,
 seconds and the original WAV path. The source is the recording's origin.
 Optional references.json maps raw filenames to near-verbatim text, "" for
 confirmed silence and null for audio that cannot be scored.
-All deltas are long minus short. A final line still being written is ignored.
+Deltas are long minus short, or candidate minus baseline with --candidate.
+Use --candidate RUN_DIR --prompt short to compare builds on the same inputs. A final line still being written is ignored.
 """
 import argparse
+import hashlib
 import json
 import math
 import re
@@ -19,6 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 PROMPTS = ("short", "long")
+BUILDS = ("baseline", "candidate")
 
 
 @dataclass(frozen=True)
@@ -169,27 +172,28 @@ def speed(items):
                 worst_call_s=distribution([r.max_ns / 1e9 for r in items]))
 
 
-def summarize(names, rows, refs, terms):
+def summarize(names, rows, refs, terms, modes):
     paired = [name for name in names if len(rows.get(name, {})) == 2]
     ok = [name for name in paired if all(r.status == "ok" for r in rows[name].values())]
     group = dict(expected=len(names), paired=len(paired), both_ok=len(ok), results={}, comparisons={})
-    for mode in PROMPTS:
+    for mode in modes:
         items = [rows[n][mode] for n in names if mode in rows.get(n, {})]
         group["results"][mode] = dict(completed=len(items), status=dict(Counter(r.status for r in items)),
                                      tokens=sorted({r.tokens for r in items}))
         if ok:
             group["results"][mode]["speed"] = speed([rows[n][mode] for n in ok])
     if ok:
-        deltas = [rows[n]["long"].rtf - rows[n]["short"].rtf for n in ok]
+        first, second = modes
+        deltas = [rows[n][second].rtf - rows[n][first].rtf for n in ok]
         group["paired_rtf_delta"] = distribution(deltas)
-        group["long_faster"] = sum(d < 0 for d in deltas)
+        group[second + "_faster"] = sum(d < 0 for d in deltas)
     for kind, reference in refs.items():
         # Score all completed pairs, including missing text as deletions.
         matched = [name for name in paired if name in reference]
         if not matched:
             continue
         scores = group["comparisons"][kind] = {}
-        for mode in PROMPTS:
+        for mode in modes:
             scores[mode] = {}
             for field in ("raw", "formatted"):
                 outputs = {n: getattr(rows[n][mode], field) for n in matched}
@@ -208,16 +212,45 @@ def summarize(names, rows, refs, terms):
     return group
 
 
-def report(root, reviewed=None):
+def build_pairs(root, candidate, meta, baseline, prompt):
+    """Use one frozen corpus and compare only like-for-like replay jobs."""
+    other = json.loads((candidate / "meta.json").read_text())
+    if meta.keys() != other.keys():
+        raise ValueError("recording sets differ")
+    if (root / "input" / prompt).read_bytes() != (candidate / "input" / prompt).read_bytes():
+        raise ValueError("prompt bytes differ")
+    current, partial = read_results(candidate / "results.tsv", other)
+    pairs = defaultdict(dict)
+    for name in meta:
+        if Path(name).name != name or not name.endswith(".raw"):
+            raise ValueError("invalid PCM name")
+        for mode, folder, table in zip(BUILDS, (root, candidate), (baseline, current)):
+            if hashlib.sha256((folder / "input" / name).read_bytes()).hexdigest() != meta[name]["sha256"]:
+                raise ValueError("PCM bytes differ from the baseline manifest")
+            if prompt in table.get(name, {}):
+                pairs[name][mode] = table[name][prompt]
+        if len(pairs[name]) == 2 and pairs[name]["baseline"].tokens != pairs[name]["candidate"].tokens:
+            raise ValueError("prompt token counts differ")
+    return pairs, partial
+
+
+def report(root, reviewed=None, *, candidate=None, prompt=None):
     meta = json.loads((root / "meta.json").read_text())
     rows, partial = read_results(root / "results.tsv", meta)
+    modes = PROMPTS
+    if candidate is not None:
+        if prompt not in PROMPTS:
+            raise ValueError("select a fixed prompt for the build comparison")
+        rows, interrupted = build_pairs(root, candidate, meta, rows, prompt)
+        partial |= interrupted
+        modes = BUILDS
     refs, terms = references(root, meta, reviewed)
     sources = sorted({entry["source"] for entry in meta.values()})
-    groups = {"all": summarize(meta, rows, refs, terms)}
+    groups = {"all": summarize(meta, rows, refs, terms, modes)}
     for source in sources:
         names = [n for n, item in meta.items() if item["source"] == source]
-        groups[source] = summarize(names, rows, refs, terms)
-    return dict(expected_jobs=2 * len(meta), completed_jobs=sum(map(len, rows.values())),
+        groups[source] = summarize(names, rows, refs, terms, modes)
+    return dict(modes=modes, fixed_prompt=prompt, expected_jobs=2 * len(meta), completed_jobs=sum(map(len, rows.values())),
                 expected_audio_s=sum(x["seconds"] for x in meta.values()), unfinished_line=partial,
                 reference_counts={k: len(v) for k, v in refs.items()}, groups=groups)
 
@@ -238,7 +271,8 @@ def render(data):
                       f"{stats['clip_rtf']['median']:.3f}/{stats['clip_rtf']['p90']:.3f}, "
                       f"slowest native call {stats['worst_call_s']['maximum']:.2f}s")
         if group["both_ok"]:
-            print(f"  Long faster on {group['long_faster']}/{group['both_ok']}, "
+            second = data["modes"][1]
+            print(f"  {second.capitalize()} faster on {group[second + '_faster']}/{group['both_ok']}, "
                   f"median paired RTF change {group['paired_rtf_delta']['median']:+.3f}")
     print("\nNormalized word edits divided by reference words, pooled over completed pairs.")
     print("Logs measure ASR disagreement only. Previews can be truncated. Reviewed text is edited, not verbatim.")
@@ -259,7 +293,7 @@ def render(data):
 
 
 def regressions(data, rtf_pct=None, wer_points=None):
-    """Optional gates for a complete corpus. Compare long to short."""
+    """Optional gates for a complete corpus. Compare the second arm to the first."""
     if rtf_pct is None and wer_points is None:
         return []
     if any(v is not None and (not math.isfinite(v) or v < 0) for v in (rtf_pct, wer_points)):
@@ -267,23 +301,24 @@ def regressions(data, rtf_pct=None, wer_points=None):
     if not data["expected_jobs"] or data["unfinished_line"] or data["completed_jobs"] != data["expected_jobs"]:
         return ["incomplete paired run"]
     group = data["groups"]["all"]
+    modes = data["modes"]
     errors = []
     if rtf_pct is not None:
         if not group["both_ok"]:
             errors.append("no paired speech timings")
         else:
-            short, long = [group["results"][mode]["speed"]["asr_rtf"] for mode in PROMPTS]
-            if long > short * (1 + rtf_pct / 100):
-                errors.append("long prompt exceeded ASR time budget")
+            old, new = [group["results"][mode]["speed"]["asr_rtf"] for mode in modes]
+            if new > old * (1 + rtf_pct / 100):
+                errors.append(f"{modes[1]} exceeded ASR time budget")
     if wer_points is not None:
         refs = group["comparisons"].get("listening", {})
-        rates = [refs.get(mode, {}).get("raw", {}).get("normalized_wer") for mode in PROMPTS]
+        rates = [refs.get(mode, {}).get("raw", {}).get("normalized_wer") for mode in modes]
         if None in rates:
             errors.append("no listening reference words")
         elif rates[1] > rates[0] + wer_points / 100:
-            errors.append("long prompt exceeded word error budget")
+            errors.append(f"{modes[1]} exceeded word error budget")
         if refs:
-            baseline, candidate = (refs[mode]["raw"] for mode in PROMPTS)
+            baseline, candidate = (refs[mode]["raw"] for mode in modes)
             if candidate["speech"]["missing"] > baseline["speech"]["missing"]:
                 errors.append("more speech clips returned no words")
             if candidate["silence"]["with_text"] > baseline["silence"]["with_text"]:
@@ -295,11 +330,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--reviewed", type=Path)
+    parser.add_argument("--candidate", type=Path, help="Second run directory for an APK comparison")
+    parser.add_argument("--prompt", choices=PROMPTS, help="Fixed prompt for both APKs")
     parser.add_argument("--json", action="store_true", help="Print aggregate JSON without transcripts")
     parser.add_argument("--max-rtf-increase-pct", type=float, help="Maximum relative ASR time increase")
     parser.add_argument("--max-wer-increase-pp", type=float, help="Maximum raw WER increase in percentage points")
     args = parser.parse_args()
-    output = report(args.directory, args.reviewed)
+    if bool(args.candidate) != bool(args.prompt):
+        parser.error("use --candidate and --prompt together")
+    output = report(args.directory, args.reviewed, candidate=args.candidate, prompt=args.prompt)
     if args.json:
         print(json.dumps(output, indent=2))
     else:

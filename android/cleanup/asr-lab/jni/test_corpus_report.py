@@ -1,3 +1,4 @@
+import hashlib
 import json
 import unittest
 from pathlib import Path
@@ -126,6 +127,37 @@ class CorpusReportTest(unittest.TestCase):
         self.assertEqual(len(regressions(data, rtf_pct=10, wer_points=5)), 2)
         self.assertFalse(regressions(data, rtf_pct=50, wer_points=50))
         self.assertFalse(regressions(data))
+
+    def test_apk_comparison_requires_identical_audio_and_prompt(self):
+        newer = self.root / "other"
+        pcm = bytes(32000)
+        self.meta = {"a.raw": dict(source="phone", path="a.wav", seconds=1,
+                                   sha256=hashlib.sha256(pcm).hexdigest())}
+        for path in (self.root, newer):
+            (path / "input").mkdir(parents=True)
+            (path / "input/a.raw").write_bytes(pcm)
+            (path / "input/short").write_bytes(b"GPU")
+            (path / "meta.json").write_text(json.dumps(self.meta))
+        self.results.write_text(row(1, "a.raw", "long", elapsed=5) + row(2, "a.raw", "short"))
+        (self.root / "references.json").write_text(json.dumps({"a.raw": "Hello"}))
+        (newer / "results.tsv").write_text(row(2, "a.raw", "short", elapsed=2, raw="Goodbye"))
+
+        def compare():
+            return report(self.root, candidate=newer, prompt="short")
+
+        data = compare()
+        self.assertEqual(data["completed_jobs"], 2)
+        self.assertEqual(regressions(data, rtf_pct=10, wer_points=5),
+                         ["candidate exceeded ASR time budget", "candidate exceeded word error budget"])
+        (newer / "results.tsv").write_text(row(1, "a.raw", "long"))
+        self.assertEqual(regressions(compare(), rtf_pct=10), ["incomplete paired run"])
+        (newer / "input/short").write_bytes(b"CPU")
+        with self.assertRaisesRegex(ValueError, "prompt bytes"):
+            compare()
+        (newer / "input/short").write_bytes(b"GPU")
+        (newer / "input/a.raw").write_bytes(bytes([1]) * len(pcm))
+        with self.assertRaisesRegex(ValueError, "PCM bytes"):
+            compare()
 
     def test_normalization_and_insertions(self):
         scores = agreements([("We’ll test.", "We'll TEST!"), ("one", "one two three"), ("", "extra")])
