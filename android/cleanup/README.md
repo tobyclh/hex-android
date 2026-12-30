@@ -206,3 +206,18 @@ the reviewed JSONL as the first argument to compare.py. Its substring checks
 are smoke tests only. Review changed intent, omitted conditions and corrections
 across segment boundaries by ear. The five synthetic examples caught missed
 self-corrections and misspelled project names on both Qwen models.
+
+## Checking a words file
+
+Save a .hexwords file from Dictation settings. From android/, after
+building the optimized variant, pass one raw transcript per line through
+the same Android import, whole-word replacements and spelling rules.
+
+    bash cleanup/replay-words.sh "$WORDS" < "$RAW" > "$CORRECTED"
+    bash cleanup/replay-words.sh "$WORDS" --check < "$CASES"
+
+The second command expects one input and its expected output per row,
+separated by a tab. Include cases that must stay unchanged. This check
+starts with an empty dictionary and rejects skipped entries. It excludes
+learned fixes, device-specific context, ASR and prose cleanup. Keep files
+private, including corrected transcripts. No microphone or device is used.

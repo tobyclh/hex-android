@@ -13,3 +13,14 @@ if [[ $# -eq 1 ]]; then
 else
     echo 'Chuchu integration skipped. Pass the absolute path to its android directory to include it.'
 fi
+
+# Check the same file format used by Settings, with positive and negative examples.
+fixture=$(mktemp)
+trap 'rm -- "$fixture"' EXIT
+cat > "$fixture" <<'JSON'
+{"format":"hex.words","version":1,"vocabulary":[{"term":"CodeBook"}],
+ "replacements":[{"heard":"edit the fax field","write":"edit the text field"}]}
+JSON
+printf '%s\t%s\n' 'code book' 'CodeBook' 'Edit the fax field.' 'Edit the text field.' \
+    'Send the fax.' 'Send the fax.' 'Edit the fax fields.' 'Edit the fax fields.' \
+    | bash cleanup/replay-words.sh "$fixture" --check
