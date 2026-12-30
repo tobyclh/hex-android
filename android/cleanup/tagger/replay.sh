@@ -15,8 +15,11 @@ mkdir -p "$out/cleanup-v3" "$out/classes"
 "$tools/apksigner" verify "$apk"
 javac --release 17 -cp "$classes:$kotlin:$android" -d "$out/classes" \
     cleanup/tagger/ReplayProse.java cleanup/asr-lab/jni/Replay.java cleanup/asr-lab/jni/CorpusReplay.java
+# The optimized app renames Kotlin's singleton field. Include the JNI
+# declaration from this same variant ahead of the app dex in the runner.
 "$tools/d8" --min-api 31 --lib "$android" --classpath "$kotlin" --classpath "$classes" \
-    --output "$out/replay.jar" "$out/classes/ReplayProse.class" "$out/classes/Replay.class" "$out/classes/CorpusReplay.class"
+    --output "$out/replay.jar" "$out/classes/ReplayProse.class" "$out/classes/Replay.class" "$out/classes/CorpusReplay.class" \
+    "$classes/ly/anoma/hex/speech/Parakeet.class"
 python3 - "$apk" "$out" <<'PY'
 from pathlib import Path
 import re

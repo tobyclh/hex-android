@@ -212,7 +212,7 @@ def summarize(names, rows, refs, terms, modes):
     return group
 
 
-def build_pairs(root, candidate, meta, baseline, prompt):
+def build_pairs(root, candidate, meta, baseline, prompt, parakeet):
     """Use one frozen corpus and compare only like-for-like replay jobs."""
     other = json.loads((candidate / "meta.json").read_text())
     if meta.keys() != other.keys():
@@ -229,19 +229,21 @@ def build_pairs(root, candidate, meta, baseline, prompt):
                 raise ValueError("PCM bytes differ from the baseline manifest")
             if prompt in table.get(name, {}):
                 pairs[name][mode] = table[name][prompt]
-        if len(pairs[name]) == 2 and pairs[name]["baseline"].tokens != pairs[name]["candidate"].tokens:
-            raise ValueError("prompt token counts differ")
+        if len(pairs[name]) == 2:
+            expected = 0 if parakeet else pairs[name]["baseline"].tokens
+            if pairs[name]["candidate"].tokens != expected:
+                raise ValueError("unexpected candidate prompt token count")
     return pairs, partial
 
 
-def report(root, reviewed=None, *, candidate=None, prompt=None):
+def report(root, reviewed=None, *, candidate=None, prompt=None, parakeet=False):
     meta = json.loads((root / "meta.json").read_text())
     rows, partial = read_results(root / "results.tsv", meta)
     modes = PROMPTS
     if candidate is not None:
         if prompt not in PROMPTS:
             raise ValueError("select a fixed prompt for the build comparison")
-        rows, interrupted = build_pairs(root, candidate, meta, rows, prompt)
+        rows, interrupted = build_pairs(root, candidate, meta, rows, prompt, parakeet)
         partial |= interrupted
         modes = BUILDS
     refs, terms = references(root, meta, reviewed)
@@ -250,7 +252,7 @@ def report(root, reviewed=None, *, candidate=None, prompt=None):
     for source in sources:
         names = [n for n, item in meta.items() if item["source"] == source]
         groups[source] = summarize(names, rows, refs, terms, modes)
-    return dict(modes=modes, fixed_prompt=prompt, expected_jobs=2 * len(meta), completed_jobs=sum(map(len, rows.values())),
+    return dict(modes=modes, fixed_prompt=prompt, parakeet_candidate=parakeet, expected_jobs=2 * len(meta), completed_jobs=sum(map(len, rows.values())),
                 expected_audio_s=sum(x["seconds"] for x in meta.values()), unfinished_line=partial,
                 reference_counts={k: len(v) for k, v in refs.items()}, groups=groups)
 
@@ -330,6 +332,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--reviewed", type=Path)
+    parser.add_argument("--parakeet-candidate", action="store_true", help="Expect zero prompt tokens for the Parakeet word list")
     parser.add_argument("--candidate", type=Path, help="Second run directory for an APK comparison")
     parser.add_argument("--prompt", choices=PROMPTS, help="Fixed prompt for both APKs")
     parser.add_argument("--json", action="store_true", help="Print aggregate JSON without transcripts")
@@ -338,7 +341,10 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if bool(args.candidate) != bool(args.prompt):
         parser.error("use --candidate and --prompt together")
-    output = report(args.directory, args.reviewed, candidate=args.candidate, prompt=args.prompt)
+    if args.parakeet_candidate and not args.candidate:
+        parser.error("--parakeet-candidate requires --candidate")
+    output = report(args.directory, args.reviewed, candidate=args.candidate,
+                    prompt=args.prompt, parakeet=args.parakeet_candidate)
     if args.json:
         print(json.dumps(output, indent=2))
     else:

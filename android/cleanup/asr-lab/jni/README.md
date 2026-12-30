@@ -224,3 +224,26 @@ point of additional word error. The comparison checks both directories'
 PCM against the baseline hashes and requires identical prompt files and
 token counts. It uses the baseline listening references for both APKs.
 Run again with `--prompt long` for the larger glossary.
+
+### Comparing Qwen with Parakeet
+
+Use a verified Parakeet TDT-CTC 110M file and the same PCM, job list and
+comma-space separated terms as the Qwen run. Run inside the private device
+directory with the newly built replay.jar first on the classpath.
+
+    LD_LIBRARY_PATH="$PWD" CLASSPATH=replay.jar:app-code.jar /system/bin/app_process /system/bin \
+        CorpusReplay "$PARAKEET_MODEL" jobs --parakeet >results.tsv 2>timing.log
+
+The runner gives Parakeet four threads and the native vocabulary array.
+The timestamp table is stripped off. The token column is zero because
+this decoder rescores words instead of consuming a text prompt. The
+comparison requires the same prompt bytes and checks the PCM hashes.
+
+    python3 "$lab/corpus_report.py" "$RUN" --candidate "$PARAKEET_RUN" \
+        --prompt short --parakeet-candidate
+
+This isolates the decoder under the same QwenSession segmentation and
+Silero detector. Compare the raw column before formatting. The live Fast
+English keyboard uses different segment lengths and sentence restoration.
+For vocabulary-only corrections, run both sets of raw transcripts through
+[the same words file](../../README.md#checking-a-words-file).

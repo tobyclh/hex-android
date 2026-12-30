@@ -149,6 +149,13 @@ class CorpusReportTest(unittest.TestCase):
         self.assertEqual(data["completed_jobs"], 2)
         self.assertEqual(regressions(data, rtf_pct=10, wer_points=5),
                          ["candidate exceeded ASR time budget", "candidate exceeded word error budget"])
+        with self.assertRaisesRegex(ValueError, "token count"):
+            report(self.root, candidate=newer, prompt="short", parakeet=True)
+        native = row(2, "a.raw", "short").replace("\t25\t", "\t0\t")
+        (newer / "results.tsv").write_text(native)
+        with self.assertRaisesRegex(ValueError, "token count"):
+            compare()
+        self.assertEqual(report(self.root, candidate=newer, prompt="short", parakeet=True)["completed_jobs"], 2)
         (newer / "results.tsv").write_text(row(1, "a.raw", "long"))
         self.assertEqual(regressions(compare(), rtf_pct=10), ["incomplete paired run"])
         (newer / "input/short").write_bytes(b"CPU")
