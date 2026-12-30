@@ -42,7 +42,7 @@ internal object DebugRecordings {
     }
     private val stamp = DateTimeFormatter.ofPattern("uuuuMMdd-HHmmss-SSS", Locale.ROOT)
     fun enabled(context: Context) = BuildConfig.DIAGNOSTICS &&
-        Holiday.prefs(context).getBoolean("saveRecordings", true)
+        Holiday.prefs(context).getBoolean("saveRecordings", BuildConfig.SAVE_TEST_RECORDINGS)
 
     fun start(context: Context, source: DictationPlace): RecordingLog? {
         if (!enabled(context)) return null

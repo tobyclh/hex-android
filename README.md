@@ -1,4 +1,20 @@
-# Hex
+# Hex Holiday for Android
+
+An experimental Android fork of [Hex](https://github.com/anomalyco/hex).
+It runs English Qwen3-ASR on the device and streams editable text into the
+focused field. The keyboard can use project and conversation vocabulary
+from compatible Chuchu and SchildiChat builds. The waveform displays the
+current hints, which may include parts of a conversation.
+
+- [Build, install and configure the Android keyboard](android/cleanup/README.md)
+- [Qwen3-ASR model requirements and replay tests](android/cleanup/asr-lab/jni/README.md)
+- [How editor context reaches the keyboard](android/cleanup/editor-context.md)
+
+The optimized test build targets arm64 and installs alongside upstream Hex.
+Qwen weights are separate. Saving audio and transcript logs to Downloads is
+opt-in. Files saved there survive uninstall.
+
+## Upstream Hex
 
 <a href="https://opencode.ai"><picture><source media="(prefers-color-scheme: dark)" srcset="https://opencode.ai/brand/badges/opencode-built-with-g-dark-20.svg"><img alt="Built with OpenCode" src="https://opencode.ai/brand/badges/opencode-built-with-g-light-20.svg" height="20" /></picture></a>
 

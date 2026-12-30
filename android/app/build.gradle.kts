@@ -96,6 +96,13 @@ val previewChannel = providers.gradleProperty("hexPreviewChannel").orNull
 val feedbackKey = providers.gradleProperty("hexFeedbackKey").orNull?.trim().orEmpty()
 check(feedbackKey.isEmpty() || Regex("bh_pub_[0-9a-f]{64}").matches(feedbackKey)) { "hexFeedbackKey must be a Bellhop report key (bh_pub_…)" }
 
+// Shared storage persists after uninstall. Only opt in on a dedicated test device.
+val saveTestRecordings = providers.gradleProperty("hexSaveTestRecordings").orNull
+    ?: Properties().apply {
+        val local = rootProject.file("local.properties")
+        if (local.isFile) local.inputStream().use(::load)
+    }.getProperty("hexSaveTestRecordings", "false")
+
 android {
     namespace = "ly.anoma.hex"
     compileSdk = 36
@@ -110,6 +117,7 @@ android {
         buildConfigField("String", "FEEDBACK_KEY", "\"$feedbackKey\"")
         // Labs › Diagnostics: Hex Preview and debug builds (below), never the Play release.
         buildConfigField("boolean", "DIAGNOSTICS", "false")
+        buildConfigField("boolean", "SAVE_TEST_RECORDINGS", saveTestRecordings.toBoolean().toString())
         buildConfigField("boolean", "HOLIDAY", "false")
         ndk { abiFilters += "arm64-v8a" }
         externalNativeBuild.cmake {

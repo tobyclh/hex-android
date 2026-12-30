@@ -37,8 +37,12 @@ See [desktop cleanup and replay](tagger/README.md).
 
 ## Recording retention
 
-Optimized Holiday, debug and Preview have **Save test recordings and logs** enabled
-by default under Dictation. Every captured dictation, including cancelled
+**Save test recordings and logs** is off by default. For diagnostics, enable it
+under Dictation in Holiday, debug or Preview. To default to recording on a
+dedicated test device, set `hexSaveTestRecordings=true` in the ignored
+`android/local.properties`. The in-app preference takes precedence.
+
+When enabled, every captured dictation, including cancelled
 and failed recognition attempts, is saved as a 16 kHz mono WAV in
 **Downloads/Hex Recordings**. A background writer uses Android MediaStore.
 Files are shared storage, survive app removal, and contain all captured
