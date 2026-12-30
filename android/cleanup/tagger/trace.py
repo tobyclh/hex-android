@@ -7,6 +7,7 @@ def hypotheses(lines):
     seals = {}
     chunks = []
     pauses = set()
+    boundaries = set()
     previous_seal = None
     for line in lines:
         header, _, text = line.rstrip("\r\n").partition(" text=")
@@ -16,11 +17,16 @@ def hypotheses(lines):
         fields = dict(p.split("=", 1) for p in parts[2:] if "=" in p)
         event = parts[1]
         key = fields.get("request"), fields.get("pass")
-        if event == "infer_start" and fields.get("kind") == "seal":
+        if event == "boundary" and fields.get("cut", "0") != "0":
+            # A Silero gap can keep all samples, with no skip_silence.
+            boundaries.add((fields.get("request"), fields["cut"]))
+        elif event == "infer_start" and fields.get("kind") == "seal":
             seals[key] = fields.get("end")
         elif event == "infer_end" and key in seals and text not in ("", "null"):
             chunks.append(text.strip())
             previous_seal = (fields.get("request"), seals.pop(key))
+            if previous_seal in boundaries:
+                pauses.add(len(chunks) - 1)
         elif event == "skip_silence" and previous_seal == (fields.get("request"), fields.get("first")):
             pauses.add(len(chunks) - 1)
         elif event == "result" and text not in ("", "null"):
