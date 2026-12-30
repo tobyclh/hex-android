@@ -9,6 +9,32 @@ class QwenProseTest {
     private val options = SpeechOptions(Style.Polished, DictationLanguage.English, clean = true, translate = false)
     private fun format(text: String, vararg cuts: Int) = QwenProse(options) { value, _, _, _ -> value }.format(text, cuts.toSet())
 
+    @Test fun graphicsContextCorrectsTheHomophoneAcrossPreviewAndFinal() {
+        val prose = QwenProse(options) { value, _, _, _ -> value }
+        val start = "Try a GPU solution. I think earlier, just using Vulcan"
+        assertEquals("Try a GPU solution. I think earlier, just using Vulkan.",
+            prose.format(start, emptySet()))
+        assertEquals("Try a GPU solution. I think earlier, just using Vulkan didn't help.",
+            prose.format("$start didn't help.", emptySet()))
+        assertEquals("Vulkan shaders work.", format("vulcan shaders work."))
+        for (text in listOf("Meet a Vulcan.", "The GPU renders a Vulcan salute.",
+            "Try GPU files vulcan.so and /tmp/vulcan.", "Use GPU flag --vulcan.",
+            "Type exactly Vulcan on the GPU.")) assertEquals(text, format(text))
+    }
+
+    @Test fun suppliedGraphicsNameRespectsExplicitSpellings() {
+        val context = DictationContext().apply { offer(listOf("Vulkan"), emptyList()) }
+        val supplied = options.copy(dictationContext = context)
+        fun render(config: SpeechOptions, text: String) =
+            QwenProse(config) { value, _, _, _ -> value }.format(text, emptySet())
+        assertEquals("Meet a Vulcan.", render(supplied, "Meet a Vulcan."))
+        assertEquals("Try Vulkan.", render(supplied, "Try Vulcan."))
+        assertEquals("Try Vulcan.", render(supplied.copy(vocabulary = listOf("Vulcan")), "Try Vulcan."))
+        assertEquals("Try Vulcan.", render(supplied.copy(replacements =
+            listOf(WordReplacement("alternate", "Vulcan"))), "Try alternate."))
+        assertEquals("Try Vulcan.", render(supplied.copy(style = Style.Verbatim), "Try Vulcan."))
+    }
+
     @Test fun forcedCutsAreNotAutomaticallySentenceBoundaries() {
         val first = "This version seems much more."
         val raw = "$first Reliable on mobile."

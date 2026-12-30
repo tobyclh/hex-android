@@ -40,6 +40,30 @@ internal class QwenProse(
         }
     }
 
+    // Hints influence recognition but cannot force a homophone's spelling.
+    // Defer to the user's words and keep non-graphics senses of Vulcan.
+    private val graphicsSpelling by lazy {
+        val terms = options.vocabulary + options.dictationContext?.freeze()?.terms.orEmpty() + options.fieldHints
+        when {
+            terms.any { it.equals("Vulcan", true) } ||
+                options.replacements.any { vulcan.containsMatchIn(it.write) } ||
+                options.fixes.any { vulcan.containsMatchIn(it.meant) } -> null
+            terms.any { it.equals("Vulkan", true) } -> true
+            else -> false
+        }
+    }
+
+    private fun graphicsNames(text: String): String {
+        if (!text.contains("vulcan", ignoreCase = true)) return text
+        val supplied = graphicsSpelling ?: return text
+        return vulcan.replace(text) { hit ->
+            val nearby = text.substring(maxOf(0, hit.range.first - 96), minOf(text.length, hit.range.last + 97))
+            val technical = graphics.containsMatchIn(nearby) || supplied && apiUse.containsMatchIn(nearby)
+            if (technical && !otherSense.containsMatchIn(nearby))
+                "Vulkan" else hit.value
+        }
+    }
+
     private val cached = linkedMapOf<String, String>()
 
     fun format(raw: String, cuts: Set<Int>, trace: ((String) -> Unit)? = null): String {
@@ -57,7 +81,7 @@ internal class QwenProse(
             val pieces = ArrayList<String>()
             // A correction can straddle the sentence that starts the next
             // cache block. Resolve explicit cues before making those cuts.
-            val resolved = modelNames(options.dictationContext?.resolveAppName(spoken) ?: spoken)
+            val resolved = graphicsNames(modelNames(options.dictationContext?.resolveAppName(spoken) ?: spoken))
             if (resolved != spoken) repairs++
             for (piece in blocks(EnglishProse.repair(resolved))) {
                 val previous = cached[piece]
@@ -94,6 +118,10 @@ internal class QwenProse(
     }
 
     companion object {
+        private val vulcan = Regex("""(?i)(?<![\p{L}\p{N}_.@/\\#-])vulcan(?=$|[\s,;:!?)]|\.(?![\w./]))""")
+        private val graphics = Regex("""(?i)\b(?:GPUs?|OpenGL|OpenCL|DirectX|Metal API|WebGPU|SPIR-V|GLSL|shaders?|graphics API|Adreno|Mali|Vulkan)\b""")
+        private val apiUse = Regex("""(?i)\b(?:(?:try|use|using|enable|switch to|support|via|with) +vulcan|vulcan +(?:API|driver|backend|support|compute|pipeline|loader|renderer|SDK))\b""")
+        private val otherSense = Regex("""(?i)\b(?:Star Trek|Spock|salute|planet|Roman|god|rocket|Centaur|bomber|Kawasaki)\b""")
         private val modelId = Regex("""[A-Z][0-9]{2,3}[A-Z]""")
         private val spokenId = Regex("""(?i)(?<![\w./-])([a-z])[ -]*([0-9]{2,3}|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)[ -]*([a-z])(?=$|[ ,.!?])""")
         private val devicePhrase = Regex("""(?i)\b(?:my|your|the|on|using|with) +$""")
