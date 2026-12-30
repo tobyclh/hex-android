@@ -1,5 +1,6 @@
 package ly.anoma.hex.keyboard
 
+import ly.anoma.hex.speech.PromptInspector
 import android.content.Context
 import android.graphics.Rect
 import android.view.View
@@ -156,7 +157,7 @@ internal class KeyboardView(context: Context, private val ime: HexKeyboard, val 
     }
     /** Labs › Keyboard › Hex key on the left changed: the strip moves its Hex key to that end. */
     fun hexKeySideChanged() = strip.placeHexKey()
-    fun setLevel(value: Float) = strip.setLevel(value)
+    fun setLevel(value: Float, prompt: PromptInspector.Pass?) = strip.setLevel(value, prompt)
     fun flushRollover() = keys.flushRollover()
     fun cancelGestures() { strip.cancelGestures(); keys.cancelGestures() }
     /** The editor went away: the next one starts on the letters. */

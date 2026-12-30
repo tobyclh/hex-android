@@ -1,0 +1,1 @@
+{ global: Java_ly_anoma_hex_speech_QwenNative_*; local: *; };

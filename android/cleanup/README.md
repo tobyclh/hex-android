@@ -1,28 +1,98 @@
 # Hex Holiday for Android
 
-Local experimental arm64 debug variant based on upstream d6e6913. The package
+Local experimental arm64 Holiday variant based on upstream d6e6913. The package
 `ly.anoma.hex.holiday` installs beside Hex. Keep the same debug signing key for updates.
-The production and preview targets are upstream package identities. Use only the debug APK.
+The production and preview targets are upstream package identities. Use the optimized Holiday APK for daily tests.
 
 ## Build
 
 Use JDK 21, Android SDK 36, NDK 27.0.12077973, Android CMake 3.22.1, host CMake 3.22+
-with Ninja, patch and a C++17 compiler. Run from android/ with ANDROID_HOME set.
+with Ninja, patch, curl, unzip and a C++17 compiler on Linux x86_64. Holiday also
+uses Rust 1.99.1 for the desktop cleanup runtime. Run from android/ with ANDROID_HOME set.
 
 ```sh
-./gradlew :app:assembleDebug :app:testDebugUnitTest
+rustup toolchain install 1.99.1 --profile minimal
+rustup target add aarch64-linux-android --toolchain 1.99.1
+./gradlew :app:assembleOptimized :app:testOptimizedUnitTest
+python3 -B cleanup/test_latency.py
+python3 -B cleanup/test_trace.py
 cleanup/build.sh host
 cleanup/asr.sh
 ```
+
+For a separate debug build with offline Fast live English, set `HEX_ENGLISH_ASSETS` to a directory containing
+only `para110.gguf` (Parakeet TDT-CTC 110M, SHA-256 pinned in ModelStore)
+when running Gradle. All files in this directory become debug APK assets.
+The app copies and verifies the model on its transcription worker at first use.
 
 The pinned llama.cpp build is isolated from Whisper's ggml. It reuses the Android
 in-process backtrace patch and passes the same native import and export checks.
 The APK contains the llama.cpp license. Editor weights are separate.
 
+Debug and optimized builds fetch the two desktop artifacts on the build host
+and verify the pins in tagger/assets.sh. The Android package includes Hex's
+schema-3 ONNX cleanup tagger and Silero VAD v6.2. The Qwen ASR weights stay
+separate. Both new stages run locally, with no downloads on the keyboard.
+See [desktop cleanup and replay](tagger/README.md).
+
+## Recording retention
+
+Optimized Holiday, debug and Preview have **Save test recordings and logs** enabled
+by default under Dictation. Every captured dictation, including cancelled
+and failed recognition attempts, is saved as a 16 kHz mono WAV in
+**Downloads/Hex Recordings**. A background writer uses Android MediaStore.
+Files are shared storage, survive app removal, and contain all captured
+speech including pauses. Allow about 1.9 MB per minute. Delete them in
+the system file manager. Turning this off affects future recordings.
+The matching TXT includes recognized words, CPU eligibility, errors and timing.
+Production release does not enable the recording writer.
+
+Run `python3 cleanup/latency.py "Hex-….txt" > passes.csv` from android/.
+Every line starts with monotonic nanoseconds since the recording ticket opened.
+Match events by request (p for preview, f for final) and pass. The queued end
+is the snapshot length for Qwen. Each inference uses WAV samples [first, end)
+at 16,000 Hz, including any overlap with earlier passes. Native timestamps are
+written after the call returns. Use their values for ordering across threads.
+
+Ready means the read containing the last sample returned to Hex. Queue wait
+ends when the worker picks up the snapshot. Inference includes model access
+and CPU checks. Native time measures the JNI decode and string conversion.
+Result and editor offer times belong to the whole request, so multiple passes
+can share them. An accepted composition means the editor returned true.
+None of these measure screen rendering or word-level alignment. Blank cells
+mean an event was absent. Automatic stops use capture end if no stop was logged.
+
+The TXT logs include a vad event for each speech check. Its first and end
+samples describe the exact range inspected. The speech field is true, false
+or null if the detector was unavailable. A negative preview is checked again
+on the full segment before skipping it. A skip_noise event identifies audio
+discarded after a full negative check. A skip_silence event identifies a gap
+between segments. A continuation event records the number of characters added
+to Qwen's hints for the next segment, or zero if cleared.
+The cleanup event records elapsed
+nanoseconds, calls, cache hits, fallback blocks and vetoes per request. The
+CSV repeats those metrics on each pass of that request. A send_visible event
+marks Enter. There is no final transcript request for that action.
+
 ## Try it
 
-Install app/build/outputs/apk/debug/app-debug.apk and complete Hex Holiday setup.
-In Dictation, enable Live preview. For editing choose Local editor model and select
+Install app/build/outputs/apk/optimized/app-optimized.apk and complete Hex Holiday setup.
+In Dictation, enable Live preview. With English selected and translation off,
+Qwen is the default on all devices once imported. An explicit opt-out is
+preserved. Fast live English is an optional Parakeet override for the keyboard
+in builds with the model bundled. It defaults off on all devices. Qwen uses
+the desktop cleanup model for live previews and final text when English,
+Polished and Clean up what I say are selected. Verbatim preserves hesitations.
+Fast live English skips cleanup.
+Both skip semantic editing.
+
+For other recognition modes, optionally enable Clean up what I say and
+Conservative cleanup with English selected, outside Verbatim. This bypasses
+false-start deletion and the semantic editor. Ordinary spelling, style, custom
+replacements and spoken formatting settings still apply. Only adjacent repeats
+of a short list of words and phrases can be collapsed. This works offline.
+
+For the separate local semantic editor choose Local editor model and select
 one of the pinned file hashes in Holiday.kt. The importer copies and verifies
 the file before replacing a working model.
 
@@ -33,10 +103,26 @@ Enable Clean up what I say and Semantic cleanup, and use English outside Verbati
 Labs → Keyboard → Hardware keyboard → Dictation shortcut includes left Alt+D.
 Prefer Word replacements for recurring recognition errors with known spellings.
 
-The keyboard previews a rolling eight seconds of speech in the strip, aiming for
-a refresh every two seconds with at most one preview queued. The preview is read-only.
-Keyboard and Home stop after three minutes. Final recognition uses the complete
-recording. Editing takes the baseline formatted transcript, with a 1024-token
+Live preview uses Android composing text at the cursor. The waveform stays in
+the keyboard. Plain Enter, numpad Enter or the keyboard's Enter key ends
+dictation immediately and performs the editor's usual action on the visible
+text. Anything still being recognized is intentionally omitted. Use Alt+D
+or ✓ to finish recognition and include the last words. Modified Enter keys
+retain their normal behavior. Install Chuchu 0.6.0.16 or later so a hardware
+Enter can still reach Hex after manual edits clear the terminal mirror.
+
+Typing during dictation commits the visible draft. After 800 ms
+without typing, new previews continue at the cursor. Hex aligns the last 24
+words of the previous hypothesis to find the new portion. If recognition
+rewrites the boundary substantially, check for missing or duplicated words.
+Cancelling removes only the remaining active composition. Chuchu mirrors composing changes to the terminal immediately, so
+previews there stop updating beyond 960 UTF-16 units to avoid resetting its
+mirror. The final result can be longer. Fast live English checks every half
+second and splits near quiet points at 4–6 seconds. Qwen starts previews at 1.3 seconds and requests
+another after one second or when the decoder becomes free. Pauses of 1.2 seconds
+can seal a segment early. Continuous speech splits at 12–16 seconds. Other recognizers preview only their initial
+four or eight seconds. Only one preview can be pending. Keyboard and Home stop
+after three minutes. Local semantic editing takes the baseline formatted transcript, with a 1024-token
 input ceiling including instructions and a 15 s generation budget checked between
 decode steps. Over-budget, malformed, code-like or rejected edits fall back to the
 baseline. Always review the result. The filters cannot guarantee meaning preservation.

@@ -16,6 +16,8 @@ internal interface KeyboardTextTarget {
     fun compose(text: String): Boolean = commit(text)
     /** The composing text is done: the editor keeps it as its own text (Labs › Keyboard › Hardware keyboard). */
     fun finishComposing() {}
+    /** A live dictation must reach the editor as displayed, before any Enter expansion. */
+    fun sendVisibleDictation(): Boolean = false
     fun deleteBefore(length: Int): Boolean
     fun deleteCodePointsBefore(count: Int): Boolean
     fun beginBatch()
@@ -27,23 +29,43 @@ internal interface KeyboardTextTarget {
 }
 
 /** The current editor's InputConnection, looked up on every call: it changes with each field. */
-internal class InputConnectionTarget(private val ime: InputMethodService) : KeyboardTextTarget {
+internal class InputConnectionTarget(private val ime: InputMethodService, private val editing: (Boolean) -> Unit = {},
+                                     private val sendVisible: () -> Boolean = { false }) : KeyboardTextTarget {
     private val ic get() = ime.currentInputConnection
     override val connected get() = ic != null
     override fun before(length: Int) = ic?.getTextBeforeCursor(length, 0)?.toString()
     override fun after(length: Int) = ic?.getTextAfterCursor(length, 0)?.toString()
     override fun selected() = ic?.getSelectedText(0)?.toString()
     override fun capsMode(mask: Int) = ic?.getCursorCapsMode(mask) ?: 0
-    override fun commit(text: String) = ic?.commitText(text, 1) ?: false
+    override fun commit(text: String) = run {
+        editing(text.lastOrNull()?.isWhitespace() == false)
+        ic?.commitText(text, 1) ?: false
+    }
     // The word a physical keyboard is typing (Labs › Keyboard › Hardware keyboard), replaced whole each letter.
-    override fun compose(text: String) = ic?.setComposingText(text, 1) ?: false
+    override fun compose(text: String) = run {
+        editing(text.lastOrNull()?.isWhitespace() == false)
+        ic?.setComposingText(text, 1) ?: false
+    }
     override fun finishComposing() { ic?.finishComposingText() }
-    override fun deleteBefore(length: Int) = ic?.deleteSurroundingText(length, 0) ?: false
-    override fun deleteCodePointsBefore(count: Int) = ic?.deleteSurroundingTextInCodePoints(count, 0) ?: false
+    override fun sendVisibleDictation() = sendVisible()
+    override fun deleteBefore(length: Int) = run {
+        editing(false)
+        ic?.deleteSurroundingText(length, 0) ?: false
+    }
+    override fun deleteCodePointsBefore(count: Int) = run {
+        editing(false)
+        ic?.deleteSurroundingTextInCodePoints(count, 0) ?: false
+    }
     override fun beginBatch() { ic?.beginBatchEdit() }
     override fun endBatch() { ic?.endBatchEdit() }
-    override fun setSelection(start: Int, end: Int) = ic?.setSelection(start, end) ?: false
+    override fun setSelection(start: Int, end: Int) = run {
+        editing(false)
+        ic?.setSelection(start, end) ?: false
+    }
     override fun performEditorAction(id: Int) = ic?.performEditorAction(id) ?: false
     override fun defaultEditorAction() = ime.sendDefaultEditorAction(true)
-    override fun sendKey(code: Int) = ime.sendDownUpKeyEvents(code)
+    override fun sendKey(code: Int) = run {
+        editing(false)
+        ime.sendDownUpKeyEvents(code)
+    }
 }

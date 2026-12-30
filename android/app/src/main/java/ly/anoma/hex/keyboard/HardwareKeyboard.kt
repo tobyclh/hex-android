@@ -38,6 +38,13 @@ internal object HardwareKeyboard {
     fun dictates(keyCode: Int, metaState: Int, shortcut: HardwareShortcut = HardwareShortcut.CtrlSpace) =
         shortcut.matches(keyCode, metaState)
 
+    // Leave Shift+Enter (a new line) and app shortcuts alone. Num Lock and
+    // Caps Lock do not change a plain Enter into a shortcut.
+    fun sends(keyCode: Int, metaState: Int, repeat: Int) =
+        repeat == 0 && (keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER) &&
+            metaState and (KeyEvent.META_SHIFT_MASK or KeyEvent.META_ALT_MASK or KeyEvent.META_CTRL_MASK or
+                KeyEvent.META_META_MASK or KeyEvent.META_SYM_ON or KeyEvent.META_FUNCTION_ON) == 0
+
     /** [keyCode] with [metaState] and [unicodeChar] as Android reports it: what Hex does with it. */
     fun action(keyCode: Int, metaState: Int, unicodeChar: Int,
                shortcut: HardwareShortcut = HardwareShortcut.CtrlSpace): Action = when {

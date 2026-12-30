@@ -121,6 +121,8 @@ internal object SpokenCleanup {
             if (word.isEmpty()) { words.removeAt(i); continue }
             val f = r.fillers.firstOrNull { matches(words, i, it) }
             val n = when {
+                english && (word.trimEnd(',', '.', ':', ';') == "HMM" ||
+                    (bare(word) == "mm" && words.getOrNull(i-1)?.lastOrNull()?.isDigit() == true)) -> 0
                 word.first() !in open && word.last() !in "?!" && sound.matches(bare(word)) &&
                     !(bare(word) == "uh" && words.getOrNull(i+1)?.let(::bare) == "oh") && !correcting(i) -> 1
                 english && fragment.matches(word) && i+1 < words.size && bare(words[i+1]).startsWith(word.dropLast(1).lowercase(Locale.ROOT)) -> 1

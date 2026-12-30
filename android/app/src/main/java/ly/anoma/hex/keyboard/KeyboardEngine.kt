@@ -148,13 +148,13 @@ internal class KeyboardEngine(
         return w.startsWord(window.dropLast(token.length))
     }
 
-    private fun commitToTarget(text: String): Boolean {
+    private fun commitToTarget(text: String, replacing: Int = 0): Boolean {
         val seq = selectionSeq
         val hadKnown = selStart >= 0 && selEnd >= 0
         val base = minOf(selStart, selEnd)
         if (!target.commit(text)) return false
         if (selectionSeq == seq && hadKnown) {
-            val caret = base + text.length
+            val caret = (base - replacing).coerceAtLeast(0) + text.length
             selStart = caret; selEnd = caret
         }
         return true
@@ -1148,12 +1148,13 @@ internal class KeyboardEngine(
 
     fun enter() {
         emojiQuery?.let { it.enter(); return }
+        val asShown = target.sendVisibleDictation()
         edited()
         endComposing()
         val b = if (keyEventEditor) "" else before()
         // A text replacement that ends the text goes in before the line break or the editor's action;
         // teach adaptive touch before resetting the word in progress.
-        val swap = word?.takeIf { !keyEventEditor && canEndWord() }?.textReplacement(b)
+        val swap = word?.takeIf { !asShown && !keyEventEditor && canEndWord() }?.textReplacement(b)
         val afterSwap = if (swap != null && replace(swap.original, smartWord(swap.replacement))) {
             teachEnd(b, swap)
             advanceBefore(b, swap.original.length, smartWord(swap.replacement))
@@ -1235,10 +1236,10 @@ internal class KeyboardEngine(
      * signature while the signed text is still right before the cursor, so it is never lowercased or
      * spaced onto the signature line. */
     fun insertDictation(text: String, language: String?, signature: Boolean = false, heard: String? = null,
-                        learn: Boolean = false, original: String? = null) {
+                        learn: Boolean = false, original: String? = null, composingDraft: String = "", terminalSpace: Boolean = false) {
         if (!target.connected) return
         endComposing()
-        val before = if (secure) null else target.before(maxOf(64, continuation.reach))
+        val before = if (secure) null else target.before(maxOf(64, continuation.reach) + composingDraft.length)?.removeSuffix(composingDraft)
         // The lab's anchors; off, the single character spacing has always read.
         val after = target.after(if (learn) DictationTracker.anchorLength else 1)
         val standalone = continuation.standalone(before)
@@ -1256,11 +1257,11 @@ internal class KeyboardEngine(
         }
         // Spacing is decided on the straight quotes, as it always was, so a dictation's spacing is
         // unchanged: the same smart quotes as the keys and the strip then go in with their spacing.
-        val spaced = dictationInsertion(shaped, before, after?.firstOrNull(), standalone)
+        val spaced = dictationInsertion(shaped, if (terminalSpace) "x" else before, after?.firstOrNull(), standalone)
         val result = if (smartQuotesHere()) SmartQuotes.text(spaced, before?.lastOrNull()) else spaced
         // The dictation before is judged against the field as it is now, never the one this call is about to add.
         tracker.settle()
-        if (result.isNotEmpty() && commitToTarget(result)) {
+        if (result.isNotEmpty() && commitToTarget(result, composingDraft.length)) {
             adaptive?.forget()
             continuation.record(if (signature) result else null)
             if (!secure) offerUndo(Dictated(result, target.after(16).orEmpty(),

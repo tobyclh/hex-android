@@ -1,0 +1,37 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : enable
+// One lane reuses a block of weights across four columns. No shared-memory
+// transpose, workgroup barrier or split-K scratch buffer.
+layout(local_size_x=32) in;
+layout(constant_id=0) const uint bits=4;
+layout(binding=0,std430) readonly buffer A { uint16_t raw[]; };
+layout(binding=1,std430) readonly buffer B { vec4 x[]; };
+layout(binding=2,std430) writeonly buffer D { float y[]; };
+layout(push_constant) uniform Params { uint m,n,k; } p;
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= p.m) return;
+    uint col = gl_WorkGroupID.y * 4;
+    uvec4 ix = min(col + uvec4(0,1,2,3), uvec4(p.n-1)) * (p.k/4);
+    vec4 accum = vec4(0);
+    uint stride = bits*2+1;
+    uint a = row*(p.k/32)*stride;
+    for (uint base=0; base<p.k/4; base+=8, a+=stride) {
+        float scale = unpackHalf2x16(uint(raw[a])).x;
+        vec4 sum = vec4(0);
+        [[unroll]] for (uint j=0; j<8; j++) {
+            uint addr = a+1+2*(bits==4 ? (j&3) : j);
+            uint packed = uint(raw[addr]) | (uint(raw[addr+1])<<16);
+            uvec4 bytes = uvec4(packed) >> uvec4(0,8,16,24);
+            vec4 w = bits==4 ? vec4((bytes >> ((j/4)*4)) & 15) - 8.0
+                             : vec4(ivec4(bytes<<24)>>24);
+            uvec4 t = ix + (base+j);
+            sum += vec4(dot(w,x[t.x]),dot(w,x[t.y]),dot(w,x[t.z]),dot(w,x[t.w]));
+        }
+        accum += sum * scale;
+    }
+    for (uint j=0; j<4 && col+j<p.n; ++j) y[(col+j)*p.m+row] = accum[j];
+}

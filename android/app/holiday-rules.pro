@@ -1,0 +1,13 @@
+# The lab runner loads the installed types by name, including Kotlin function parameters.
+-keep class ly.anoma.hex.speech.QwenNative { *; }
+-keep class ly.anoma.hex.speech.DesktopTagger { *; }
+-keep class ly.anoma.hex.speech.DesktopVad { *; }
+-keep class ly.anoma.hex.speech.QwenProse { *; }
+-keep interface kotlin.jvm.functions.Function1 { *; }
+-keep class ly.anoma.hex.speech.QwenSession { *; }
+-keep class ly.anoma.hex.speech.QwenHints { *; }
+-keep class ly.anoma.hex.speech.DictationContext { *; }
+-keep class ly.anoma.hex.speech.DecodeProfile { *; }
+-keep class ly.anoma.hex.speech.Holiday { native <methods>; }
+-keep interface kotlin.jvm.functions.Function0 { *; }
+-keep interface kotlin.jvm.functions.Function2 { *; }

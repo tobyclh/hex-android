@@ -64,6 +64,9 @@ class HardwareTypingTest {
         /** Each composing text set, in order. */
         val composed = ArrayList<String>()
         var finishes = 0
+        var sendVisible: () -> Boolean = { false }
+        val sent = mutableListOf<String>()
+        override fun sendVisibleDictation() = sendVisible()
         override val connected = true
 
         override fun before(length: Int) = text.substring(0, cursorStart).takeLast(length)
@@ -117,7 +120,10 @@ class HardwareTypingTest {
             return true
         }
         override fun performEditorAction(id: Int) = true
-        override fun defaultEditorAction() = true
+        override fun defaultEditorAction(): Boolean {
+            sent += text.toString()
+            return true
+        }
         override fun sendKey(code: Int) {}
 
         private fun clear() { composingStart = -1; composingEnd = -1 }
@@ -228,6 +234,23 @@ class HardwareTypingTest {
         assertEquals("woudl ", h.editor.text.toString())
     }
 
+    @Test fun screenEnterSendsTheComposingDraftOnceWithoutReplacingIt() {
+        val h = Harness()
+        val e = h.editor
+        val draft = LiveDraft(7, 3)
+        draft.update("Leave v2.7 alone", false, e::before, e::compose)
+        e.sendVisible = {
+            assertTrue(e.sent.isEmpty())
+            e.finishComposing()
+            true
+        }
+        h.engine.enter()
+        assertEquals(listOf("Leave v2.7 alone"), e.sent)
+        assertEquals(e.composed, e.sent)
+        assertEquals(-1, e.composingStart)
+        assertEquals(1, e.finishes)
+    }
+
     @Test fun aLetterInsideAWordHexDidNotStartIsTheApps() {
         val h = Harness(initial = "hell", cursor = 4)
         assertFalse(h.engine.hardwareLetter("o"))
@@ -263,6 +286,46 @@ class HardwareTypingTest {
         }
         // The same field with no flags does read words and corrections.
         assertTrue(Harness().engine.hardwareTyping)
+    }
+
+    @Test fun liveDictationReplacesOnlyItsOwnDraft() {
+        val h = Harness()
+        val e = h.editor
+        e.commit("Existing.")
+        val draft = LiveDraft(1, 2)
+        draft.update("Check spinning", true, e::before, e::compose)
+        assertEquals("Existing. Check spinning", e.text.toString())
+        draft.selection(24, 24, 9, 24)
+        draft.update("Check Spinny", true, e::before, e::compose)
+        assertEquals("Existing. Check Spinny", e.text.toString())
+        h.engine.insertDictation("Check Spinny.", "en", composingDraft = draft.text)
+        assertEquals("Existing. Check Spinny.", e.text.toString())
+    }
+
+    @Test fun cancellingLiveDictationPreservesPrefixAndNeverSendsTerminalControls() {
+        val e = Harness().editor
+        e.commit("prefix")
+        val draft = LiveDraft(2, 3)
+        draft.update("ls\r\n", true, e::before, e::compose)
+        draft.update("x".repeat(1025), true, e::before, e::compose)
+        assertEquals("prefix ls", e.text.toString())
+        assertTrue(draft.owns(e::before))
+        e.compose("")
+        assertEquals("prefix", e.text.toString())
+    }
+
+    @Test fun cursorMovementOrHostEditsStopDraftRevisions() {
+        val e = Harness().editor
+        val draft = LiveDraft(1, 2)
+        draft.update("test", false, e::before, e::compose)
+        draft.selection(2, 2, 0, 4)
+        draft.update("changed", false, e::before, e::compose)
+        assertFalse(draft.owns(e::before))
+        assertEquals("test", e.text.toString())
+        val newer = LiveDraft(2, 2)
+        newer.update("third", false, e::before, e::compose)
+        e.commit("edited")
+        assertFalse(newer.owns(e::before))
     }
 
     @Test fun undoSemanticEditBeforeRemovingDictation() {

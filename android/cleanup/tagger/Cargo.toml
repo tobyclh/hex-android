@@ -1,0 +1,35 @@
+[package]
+name = "hex-android-tagger"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lib]
+name = "hextagger"
+crate-type = ["cdylib", "rlib"]
+test = false
+doctest = false
+
+[dependencies]
+clap = { version = "4.6.7", default-features = false, features = ["std", "derive"] }
+regex = "1.13.1"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+tract-onnx = { version = "=0.23.11", default-features = false }
+tract-linalg = { version = "=0.23.11", features = ["multithread-mm"] }
+unicode-normalization = "0.1.25"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = { version = "0.21.1", default-features = false }
+
+[build-dependencies]
+cc = "1.2"
+proc-macro2 = { version = "1", features = ["span-locations"] }
+syn = { version = "2", features = ["full"] }
+
+[profile.release]
+strip = "symbols"
+codegen-units = 1
+lto = "fat"

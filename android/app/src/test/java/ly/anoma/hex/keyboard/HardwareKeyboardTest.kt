@@ -12,6 +12,20 @@ import org.junit.Test
  * a Bluetooth or USB keyboard is attached, and which of its keys are Hex's own (Ctrl+Space dictates, letters and spaces
  * are typed through the model, every other key stays the app's). */
 class HardwareKeyboardTest {
+    @Test fun onlyPlainEnterSendsTheVisibleDictation() {
+        for (key in listOf(KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER)) {
+            assertTrue(HardwareKeyboard.sends(key, 0, 0))
+            assertTrue(HardwareKeyboard.sends(key, KeyEvent.META_NUM_LOCK_ON or KeyEvent.META_CAPS_LOCK_ON, 0))
+            assertFalse(HardwareKeyboard.sends(key, 0, 1))
+            for (mod in listOf(KeyEvent.META_SHIFT_ON, KeyEvent.META_CTRL_ON, KeyEvent.META_ALT_ON,
+                    KeyEvent.META_CTRL_LEFT_ON, KeyEvent.META_SHIFT_RIGHT_ON, KeyEvent.META_META_ON)) {
+                assertFalse(HardwareKeyboard.sends(key, mod, 0))
+            }
+        }
+        assertFalse(HardwareKeyboard.sends(KeyEvent.KEYCODE_TAB, 0, 0))
+        assertFalse(HardwareKeyboard.sends(KeyEvent.KEYCODE_D, KeyEvent.META_ALT_ON, 0))
+    }
+
     @Test fun aPhysicalKeyboardIsAnythingButTheSoftKeyboardsOwn() {
         assertFalse(HardwareKeyboard.attached(Configuration.KEYBOARD_NOKEYS))
         assertTrue(HardwareKeyboard.attached(Configuration.KEYBOARD_QWERTY))

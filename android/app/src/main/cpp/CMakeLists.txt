@@ -43,11 +43,15 @@ add_custom_command(TARGET hexspeech POST_BUILD VERBATIM
     COMMAND ${CMAKE_COMMAND} -DNM=${CMAKE_NM} -DLIB=$<TARGET_FILE:hexspeech> -P ${CMAKE_CURRENT_LIST_DIR}/check-imports.cmake)
 
 # Faster English dictation (Labs): transcribe.cpp at the commit desktop Hex pins, in a library of its own,
-# libhexenglish.so, loaded only when that switch is on. It vendors its own ggml, which builds whisper.cpp's targets'
+# libhexenglish.so. It vendors its own ggml, which builds whisper.cpp's targets'
 # names, so it is a separate CMake build. The same patch keeps ggml_abort in process, and a second one leaves only
 # Parakeet in transcribe.cpp's model registry, so the linker drops the other families. Either failing to apply fails
 # the build.
 include(ExternalProject)
+if(HEX_HOLIDAY)
+    # Use the same Silero backend as desktop, sharing Parakeet's CPU library.
+    set(HEX_VAD_PATCH COMMAND ${PATCH_EXECUTABLE} -p1 -N -t -F0 -i ${CMAKE_CURRENT_LIST_DIR}/transcribe-vad.patch)
+endif()
 set(HEXENGLISH_FLAGS "-fvisibility=hidden -ffunction-sections -fdata-sections")
 ExternalProject_Add(transcribe_cpp
     URL https://codeload.github.com/anomalyco/transcribe.cpp/tar.gz/60bed89dab84f7c1fddc3a17ad7fa8a27ddfba19
@@ -56,6 +60,7 @@ ExternalProject_Add(transcribe_cpp
     DOWNLOAD_EXTRACT_TIMESTAMP ON
     PATCH_COMMAND ${PATCH_EXECUTABLE} -p1 -N -t -F0 -i ${CMAKE_CURRENT_LIST_DIR}/ggml-no-debugger.patch
         COMMAND ${PATCH_EXECUTABLE} -p1 -N -t -F0 -i ${CMAKE_CURRENT_LIST_DIR}/transcribe-parakeet-only.patch
+        ${HEX_VAD_PATCH}
     CMAKE_ARGS -DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE} -DANDROID_ABI=${ANDROID_ABI}
         -DANDROID_PLATFORM=${ANDROID_PLATFORM} -DANDROID_STL=${ANDROID_STL}
         -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=${ANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES}
@@ -70,6 +75,9 @@ ExternalProject_Add(transcribe_cpp
         <BINARY_DIR>/ggml/src/libggml-cpu.a <BINARY_DIR>/ggml/src/libggml-base.a)
 ExternalProject_Get_Property(transcribe_cpp SOURCE_DIR BINARY_DIR)
 add_library(hexenglish SHARED hexenglish.cpp)
+if(HEX_HOLIDAY)
+    target_sources(hexenglish PRIVATE hexvad.cpp)
+endif()
 add_dependencies(hexenglish transcribe_cpp)
 target_compile_features(hexenglish PRIVATE cxx_std_17)
 target_include_directories(hexenglish PRIVATE ${SOURCE_DIR}/include)

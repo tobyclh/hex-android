@@ -14,7 +14,7 @@ internal object Holiday {
     private fun model(context: Context) = File(context.noBackupFilesDir, "editor.gguf")
     fun installed(context: Context) = if (model(context).isFile) prefs(context).getString("model", null) else null
 
-    fun importModel(context: Context, uri: Uri): String {
+    fun importModel(context: Context, uri: Uri, asr: Boolean = false): String {
         val temp = File.createTempFile("editor", ".part", context.noBackupFilesDir)
         try {
             val sha = MessageDigest.getInstance("SHA-256")
@@ -30,7 +30,13 @@ internal object Holiday {
                     }
                 }
             }
-            val name = approved[sha.digest().joinToString("") { "%02x".format(it) }]
+            val digest = sha.digest().joinToString("") { "%02x".format(it) }
+            if (asr) {
+                require(digest == "aa8b1e9a46ef58292bc9068c771e4d73a869ae7879b503740a63f01bed9d0752")
+                check(temp.renameTo(QwenSpeech.model(context)))
+                return "Qwen3-ASR 1.7B"
+            }
+            val name = approved[digest]
                 ?: error("Use an original Qwen3 0.6B or 1.7B Q8_0 GGUF")
             check(temp.renameTo(model(context)))
             prefs(context).edit().putString("model", name).apply()

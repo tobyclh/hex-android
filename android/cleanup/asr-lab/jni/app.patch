@@ -1,0 +1,127 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 5875922..b33baba 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -5,7 +5,7 @@ project(qwen3-asr.cpp VERSION 0.1.1 LANGUAGES CXX)
+ set(CMAKE_CXX_STANDARD 20)
+ set(CMAKE_CXX_STANDARD_REQUIRED ON)
+ 
+-set(BUILD_SHARED_LIBS ON)
++set(BUILD_SHARED_LIBS OFF)
+ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+ set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+ 
+@@ -47,7 +47,7 @@ if (GGML_VULKAN)
+ endif ()
+ 
+ # ==================================== Library ====================================
+-add_library(qwen3-asr SHARED
++add_library(qwen3-asr STATIC
+         ${SOURCES}
+ )
+ 
+diff --git a/include/qwen3_asr.h b/include/qwen3_asr.h
+index d027a5b..f8eb56e 100644
+--- a/include/qwen3_asr.h
++++ b/include/qwen3_asr.h
+@@ -52,6 +52,9 @@ using progress_callback_t = std::function<void(int tokens_generated, int max_tok
+ // Main ASR class that orchestrates the full pipeline
+ class Qwen3ASR {
+ public:
++    std::vector<int32_t> hints;
++    std::string piece(int32_t id) const { return decoder_.decode_token(id); }
++    bool (*cancelled)() = nullptr;
+     Qwen3ASR();
+     ~Qwen3ASR();
+     
+diff --git a/src/qwen3_asr.cpp b/src/qwen3_asr.cpp
+index b4305d7..4f4c97b 100644
+--- a/src/qwen3_asr.cpp
++++ b/src/qwen3_asr.cpp
+@@ -108,7 +108,7 @@ transcribe_result Qwen3ASR::transcribe_internal(const float * samples, int n_sam
+     std::vector<float> audio_features;
+     {
+         QWEN3_TIMER("audio_encoding");
+-        if (getenv("WINDOW")) {
++        if (true) {
+             int hits = 0;
+             const int width = 800;
+             windows_.resize((mel.n_len + width - 1) / width);
+@@ -121,7 +121,7 @@ transcribe_result Qwen3ASR::transcribe_internal(const float * samples, int n_sam
+                 }
+                 auto &w = windows_[start / width];
+                 // A louder suffix may change normalization even in completed windows.
+-                if (getenv("CACHE") && part == w.mel)
++                if (true && part == w.mel)
+                     ++hits;
+                 else {
+                     w.mel.clear();
+@@ -157,6 +157,7 @@ transcribe_result Qwen3ASR::transcribe_internal(const float * samples, int n_sam
+     
+     int64_t t_decode_start = get_time_ms();
+     std::vector<int32_t> output_tokens;
++    if (cancelled && cancelled()) return result;
+     if (!decode_greedy(input_tokens, audio_features, n_audio_frames, params, output_tokens)) {
+         result.error_msg = "Decoding failed: " + error_msg_;
+         return result;
+@@ -215,11 +216,7 @@ std::vector<int32_t> Qwen3ASR::build_input_tokens(int32_t n_audio_frames,
+     tokens.push_back(im_start);
+     tokens.push_back(system_token);
+     tokens.push_back(newline);
+-    if(auto path=std::getenv("HINTS")){
+-        std::ifstream ids(path);
+-        int token;
+-        while(ids>>token && tokens.size()<96) if(token>=0 && token<151643) tokens.push_back(token);
+-    }
++    tokens.insert(tokens.end(), hints.begin(), hints.end());
+     tokens.push_back(im_end);
+     tokens.push_back(newline);
+     
+@@ -255,7 +252,7 @@ bool Qwen3ASR::decode_greedy(const std::vector<int32_t> & input_tokens,
+     const auto &cfg = decoder_.get_config();
+ 
+     int32_t n_ctx_needed = input_tokens.size() + params.max_tokens;
+-    bool cache = getenv("CACHE") && getenv("WINDOW");
++    bool cache = true && true;
+     if (!cache || capacity_ < n_ctx_needed) {
+         prefix_.clear();
+         prior_audio_.clear();
+@@ -322,6 +319,7 @@ bool Qwen3ASR::decode_greedy(const std::vector<int32_t> & input_tokens,
+     while (next_token != cfg.eos_token_id && 
+            (int32_t)output_tokens.size() < params.max_tokens) {
+         
++        if (cancelled && cancelled()) return false;
+         std::vector single_token = {next_token};
+         
+         {
+diff --git a/src/text_decoder.cpp b/src/text_decoder.cpp
+index d3ed169..939433f 100644
+--- a/src/text_decoder.cpp
++++ b/src/text_decoder.cpp
+@@ -356,7 +356,7 @@ bool TextDecoder::load_tensor_data(const std::string & path, gguf_context * ctx)
+         ggml_tensor * tensor = it->second;
+         tensor->buffer = model_.buffer;
+         tensor->data = data_base + offset;
+-        if (getenv("PACK") && tensor->type == GGML_TYPE_Q4_0 && tensor->ne[1] % 8 == 0 &&
++        if ("CPU_REPACK" && tensor->type == GGML_TYPE_Q4_0 && tensor->ne[1] % 8 == 0 &&
+             ggml_is_matrix(tensor)) {
+             auto cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+             auto reg = ggml_backend_dev_backend_reg(cpu);
+@@ -365,7 +365,7 @@ bool TextDecoder::load_tensor_data(const std::string & path, gguf_context * ctx)
+             ggml_backend_buffer_type_t type = nullptr;
+             if (extras)
+                 for (auto b = extras(cpu); b && *b; ++b)
+-                    if (!strcmp(ggml_backend_buft_name(*b), getenv("PACK")))
++                    if (!strcmp(ggml_backend_buft_name(*b), "CPU_REPACK"))
+                         type = *b;
+             if (!type) {
+                 error_msg_ = "Packed backend unavailable";
+@@ -390,7 +390,7 @@ bool TextDecoder::load_tensor_data(const std::string & path, gguf_context * ctx)
+         }
+     }
+ 
+-    fprintf(stderr, "packed=%zu backend=%s\n", packed_.size(), packed_.empty() ? "default" : getenv("PACK"));
++    fprintf(stderr, "packed=%zu backend=%s\n", packed_.size(), packed_.empty() ? "default" : "CPU_REPACK");
+     return true;
+ }
+ 

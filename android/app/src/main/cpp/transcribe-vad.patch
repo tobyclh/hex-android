@@ -1,0 +1,8 @@
+--- a/src/transcribe-arch.cpp
++++ b/src/transcribe-arch.cpp
+@@ -106,3 +106,3 @@
+-    // Hex for Android: only Parakeet, so the linker drops every other family's code.
++    // Hex Holiday shares the desktop speech detector.
+     static const Arch * const k_archs[] = {
+-        &parakeet::arch,
++        &parakeet::arch, &silero_vad::arch,

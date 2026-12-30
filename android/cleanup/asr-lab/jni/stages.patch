@@ -1,0 +1,18 @@
+--- a/include/qwen3_asr.h
++++ b/include/qwen3_asr.h
+@@ -62,4 +62,6 @@
+     std::vector<int32_t> hints;
+     std::string piece(int32_t id) const { return decoder_.decode_token(id); }
++    int64_t prefill_ms = -1;
++    int prefix_tokens = 0;
+     bool (*cancelled)() = nullptr;
+     Qwen3ASR();
+--- a/src/qwen3_asr.cpp
++++ b/src/qwen3_asr.cpp
+@@ -317,4 +317,6 @@
+             return false;
+         }
++        prefill_ms = get_time_ms() - begin;
++        prefix_tokens = past;
+         fprintf(stderr, "prefill_ms=%lld prefix_kv=%d\n", (long long)(get_time_ms() - begin), past);
+         if (cache) {

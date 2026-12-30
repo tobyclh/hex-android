@@ -1,0 +1,374 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 9a05521..5875922 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -19,7 +19,7 @@ option(GGML_VULKAN "ggml: enable Vulkan backend" OFF)
+ # Compiler flags
+ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall -Wextra -Wpedantic")
+-    set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O3 -march=native")
++    set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O3")
+     set(CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG} -g -O0")
+ elseif(MSVC)
+     add_compile_options(
+diff --git a/include/qwen3_asr.h b/include/qwen3_asr.h
+index 891100c..d027a5b 100644
+--- a/include/qwen3_asr.h
++++ b/include/qwen3_asr.h
+@@ -103,6 +103,11 @@ private:
+     
+     // Components
+     AudioEncoder encoder_;
++    struct Window {std::vector<float> mel, features;};
++    std::vector<Window> windows_;
++    std::vector<int32_t> prefix_;
++    std::vector<float> prior_audio_;
++    int capacity_=0;
+     TextDecoder decoder_;
+     MelFilters mel_filters_;
+     
+diff --git a/scripts/convert_hf_to_gguf.py b/scripts/convert_hf_to_gguf.py
+index a8ad8a1..bde7993 100644
+--- a/scripts/convert_hf_to_gguf.py
++++ b/scripts/convert_hf_to_gguf.py
+@@ -28,9 +28,6 @@ from safetensors import safe_open
+ from tqdm import tqdm
+ 
+ # Add gguf-py to path
+-GGUF_PY_PATH = Path("/root/llama.cpp/gguf-py")
+-if GGUF_PY_PATH.exists():
+-    sys.path.insert(0, str(GGUF_PY_PATH))
+ 
+ import gguf
+ 
+@@ -320,6 +317,9 @@ class Qwen3ASRConverter:
+         if n_dims <= 1:
+             return data.astype(np.float32), gguf.GGMLQuantizationType.F32
+ 
++        if tensor_name in ("token_embd.weight","output.weight") or (tensor_name.startswith("audio.encoder.") and data.ndim==2 and data.shape[1]%32==0):
++            kind=gguf.GGMLQuantizationType.Q8_0
++            return gguf.quants.quantize(data.astype(np.float32),kind),kind
+         # For 2D+ tensors, use the specified output type
+         if self.output_type == "f32":
+             return data.astype(np.float32), gguf.GGMLQuantizationType.F32
+@@ -341,18 +341,18 @@ class Qwen3ASRConverter:
+             except Exception as e:
+                 logger.warning(f"Q8_0 quantization failed for {tensor_name}: {e}, falling back to F16")
+                 return data.astype(np.float16), gguf.GGMLQuantizationType.F16
+-        elif self.output_type == "q4_1":
++        elif self.output_type == "q4_0":
+             if not self._should_quantize(tensor_name):
+                 logger.debug(f"Keeping {tensor_name} in F16 (not quantizing)")
+                 return data.astype(np.float16), gguf.GGMLQuantizationType.F16
+-            # Quantize to Q4_1
++            # Quantize to Q4_0
+             # Data must be float32 for quantization
+             data = data.astype(np.float32)
+             try:
+-                quantized = gguf.quants.quantize(data, gguf.GGMLQuantizationType.Q4_1)
+-                return quantized, gguf.GGMLQuantizationType.Q4_1
++                quantized = gguf.quants.quantize(data, gguf.GGMLQuantizationType.Q4_0)
++                return quantized, gguf.GGMLQuantizationType.Q4_0
+             except Exception as e:
+-                logger.warning(f"Q4_1 quantization failed for {tensor_name}: {e}, falling back to F16")
++                logger.warning(f"Q4_0 quantization failed for {tensor_name}: {e}, falling back to F16")
+                 return data.astype(np.float16), gguf.GGMLQuantizationType.F16
+         else:
+             # Default to F16
+@@ -472,8 +472,8 @@ class Qwen3ASRConverter:
+                 ftype = gguf.LlamaFileType.MOSTLY_F16
+             case "q8_0":
+                 ftype = gguf.LlamaFileType.MOSTLY_Q8_0
+-            case "q4_1":
+-                ftype = gguf.LlamaFileType.MOSTLY_Q4_1
++            case "q4_0":
++                ftype = gguf.LlamaFileType.MOSTLY_Q4_0
+             case _:
+                 ftype = gguf.LlamaFileType.MOSTLY_F16
+         writer.add_file_type(ftype)
+@@ -579,7 +579,7 @@ def main():
+     )
+     parser.add_argument(
+         "--type", "-t",
+-        choices=["f16", "f32", "q8_0", "q4_1"],
++        choices=["f16", "f32", "q8_0", "q4_0"],
+         default="f16",
+         help="Output data type (default: f16). q8_0 provides ~50%% size reduction with minimal quality loss."
+     )
+diff --git a/src/audio_encoder.cpp b/src/audio_encoder.cpp
+index 363e30d..7026196 100644
+--- a/src/audio_encoder.cpp
++++ b/src/audio_encoder.cpp
+@@ -62,6 +62,8 @@ bool AudioEncoder::load_model(const std::string & model_path) {
+     }
+ 
+     state_.backend_gpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr);
++    if (!state_.backend_gpu) state_.backend_gpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU, nullptr);
++    if (state_.backend_gpu) fprintf(stderr, "audio_encoder GPU selected\n");
+ 
+     std::vector<ggml_backend_t> backends;
+     std::vector<ggml_backend_buffer_type_t> backend_bufts;
+diff --git a/src/gguf_loader.cpp b/src/gguf_loader.cpp
+index 2bbead2..b88c9ff 100644
+--- a/src/gguf_loader.cpp
++++ b/src/gguf_loader.cpp
+@@ -265,6 +265,8 @@ bool GGUFLoader::load_tensor_data(const std::string & path, gguf_context * ctx,
+ 
+     // Try GPU device buffer (zero-copy on Apple Silicon unified memory)
+     ggml_backend_dev_t gpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
++    if (!gpu_dev) gpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU);
++    if (gpu_dev) fprintf(stderr, "gguf_loader GPU selected\n");
+     bool use_vram = gpu_dev && getenv("QWEN_USE_VRAM") != nullptr;
+     if (!use_vram && gpu_dev) {
+         const char * dev_name = ggml_backend_dev_name(gpu_dev);
+diff --git a/src/qwen3_asr.cpp b/src/qwen3_asr.cpp
+index b801f86..b4305d7 100644
+--- a/src/qwen3_asr.cpp
++++ b/src/qwen3_asr.cpp
+@@ -1,3 +1,5 @@
++#include <fstream>
++#include <cstdlib>
+ #include "qwen3_asr.h"
+ #include "timing.h"
+ 
+@@ -20,6 +22,7 @@ Qwen3ASR::Qwen3ASR() = default;
+ Qwen3ASR::~Qwen3ASR() = default;
+ 
+ bool Qwen3ASR::load_model(const std::string & model_path) {
++    windows_.clear(); prefix_.clear(); prior_audio_.clear(); capacity_=0;
+     int64_t t_start = get_time_ms();
+     
+     if (!encoder_.load_model(model_path)) {
+@@ -105,7 +108,34 @@ transcribe_result Qwen3ASR::transcribe_internal(const float * samples, int n_sam
+     std::vector<float> audio_features;
+     {
+         QWEN3_TIMER("audio_encoding");
+-        if (!encoder_.encode(mel.data.data(), mel.n_mel, mel.n_len, audio_features)) {
++        if (getenv("WINDOW")) {
++            int hits = 0;
++            const int width = 800;
++            windows_.resize((mel.n_len + width - 1) / width);
++            for (int start = 0; start < mel.n_len; start += width) {
++                int len = std::min(width, mel.n_len - start);
++                std::vector<float> part;
++                for (int m = 0; m < mel.n_mel; ++m) {
++                    auto first = mel.data.begin() + m * mel.n_len + start;
++                    part.insert(part.end(), first, first + len);
++                }
++                auto &w = windows_[start / width];
++                // A louder suffix may change normalization even in completed windows.
++                if (getenv("CACHE") && part == w.mel)
++                    ++hits;
++                else {
++                    w.mel.clear();
++                    w.features.clear();
++                    if (!encoder_.encode(part.data(), mel.n_mel, len, w.features)) {
++                        result.error_msg = encoder_.get_error();
++                        return result;
++                    }
++                    w.mel = std::move(part);
++                }
++                audio_features.insert(audio_features.end(), w.features.begin(), w.features.end());
++            }
++            fprintf(stderr, "window_hits=%d/%zu\n", hits, windows_.size());
++        } else if (!encoder_.encode(mel.data.data(), mel.n_mel, mel.n_len, audio_features)) {
+             result.error_msg = "Failed to encode audio: " + encoder_.get_error();
+             return result;
+         }
+@@ -134,10 +164,10 @@ transcribe_result Qwen3ASR::transcribe_internal(const float * samples, int n_sam
+     result.t_decode_ms = get_time_ms() - t_decode_start;
+     
+     result.tokens = output_tokens;
+-    const size_t text_start = std::min<size_t>(output_tokens.size(), 2);  // remove language prefix tokens
++    const size_t text_start = params.language=="English"?0:std::min<size_t>(output_tokens.size(), 2);  // remove language prefix tokens
+     std::vector text_tokens(output_tokens.begin() + text_start, output_tokens.end());
+     result.text = decoder_.decode_tokens(text_tokens);
+-    if (output_tokens.size() >= 2) {
++    if (params.language=="English") result.language="English"; else if (output_tokens.size() >= 2) {
+         result.language = decoder_.decode_token(output_tokens[1]);
+     }
+     result.success = true;
+@@ -185,6 +215,11 @@ std::vector<int32_t> Qwen3ASR::build_input_tokens(int32_t n_audio_frames,
+     tokens.push_back(im_start);
+     tokens.push_back(system_token);
+     tokens.push_back(newline);
++    if(auto path=std::getenv("HINTS")){
++        std::ifstream ids(path);
++        int token;
++        while(ids>>token && tokens.size()<96) if(token>=0 && token<151643) tokens.push_back(token);
++    }
+     tokens.push_back(im_end);
+     tokens.push_back(newline);
+     
+@@ -207,7 +242,7 @@ std::vector<int32_t> Qwen3ASR::build_input_tokens(int32_t n_audio_frames,
+     tokens.push_back(assistant_token);
+     tokens.push_back(newline);
+     
+-    (void)language;
++    if (language=="English") tokens.insert(tokens.end(), {11528,6364,151704});
+     
+     return tokens;
+ }
+@@ -217,31 +252,59 @@ bool Qwen3ASR::decode_greedy(const std::vector<int32_t> & input_tokens,
+                               int32_t n_audio_frames,
+                               const transcribe_params & params,
+                               std::vector<int32_t> & output_tokens) {
+-    const auto & cfg = decoder_.get_config();
+-    
++    const auto &cfg = decoder_.get_config();
++
+     int32_t n_ctx_needed = input_tokens.size() + params.max_tokens;
+-    if (!decoder_.init_kv_cache(n_ctx_needed)) {
+-        error_msg_ = "Failed to initialize KV cache: " + decoder_.get_error();
+-        return false;
++    bool cache = getenv("CACHE") && getenv("WINDOW");
++    if (!cache || capacity_ < n_ctx_needed) {
++        prefix_.clear();
++        prior_audio_.clear();
++        capacity_ = cache ? std::max(1024, n_ctx_needed) : n_ctx_needed;
++        if (!decoder_.init_kv_cache(capacity_)) {
++            capacity_ = 0;
++            error_msg_ = "Failed to initialize KV cache: " + decoder_.get_error();
++            return false;
++        }
+     }
+-    
+     std::vector<float> logits;
+-    
++
+     // Audio pad tokens start after: <|im_start|>system\n<|im_end|>\n<|im_start|>user\n<|audio_start|>
+-    // That's 8 tokens before the first audio_pad
+-    int32_t audio_start_pos = 9;
+-    
++    // The optional glossary shifts the first audio pad.
++    int32_t audio_start_pos = 0;
++    while (audio_start_pos < (int32_t)input_tokens.size() &&
++           input_tokens[audio_start_pos] != cfg.audio_pad_token_id)
++        ++audio_start_pos;
++    if (audio_start_pos + n_audio_frames > (int32_t)input_tokens.size())
++        return false;
++
+     {
+         QWEN3_TIMER("decode.initial_forward");
+-        if (!decoder_.forward_with_audio(
+-                input_tokens.data(), input_tokens.size(),
+-                audio_features.data(), n_audio_frames,
+-                audio_start_pos, 0, logits)) {
++        // Reuse only identical embeddings under the same prompt. Generated text follows all audio.
++        int skip = 0;
++        int dim = cfg.hidden_size;
++        if (cache && audio_start_pos > 0 && prefix_.size() == size_t(audio_start_pos) &&
++            std::equal(prefix_.begin(), prefix_.end(), input_tokens.begin())) {
++            while (skip + 1 < n_audio_frames && size_t((skip + 1) * dim) <= prior_audio_.size() &&
++                   !memcmp(audio_features.data() + skip * dim, prior_audio_.data() + skip * dim,
++                           dim * sizeof(float)))
++                ++skip;
++        }
++        int past = skip ? audio_start_pos + skip : 0;
++        prefix_.clear();
++        auto begin = get_time_ms();
++        if (!decoder_.forward_with_audio(input_tokens.data() + past, input_tokens.size() - past,
++                                         audio_features.data() + skip * dim, n_audio_frames - skip,
++                                         past ? 0 : audio_start_pos, past, logits)) {
+             error_msg_ = "Initial forward pass failed: " + decoder_.get_error();
+             return false;
+         }
++        fprintf(stderr, "prefill_ms=%lld prefix_kv=%d\n", (long long)(get_time_ms() - begin), past);
++        if (cache) {
++            prefix_.assign(input_tokens.begin(), input_tokens.begin() + audio_start_pos);
++            prior_audio_ = audio_features;
++        }
+     }
+-    
++
+     int32_t vocab_size = cfg.vocab_size;
+     int32_t n_input = input_tokens.size();
+     
+diff --git a/src/text_decoder.cpp b/src/text_decoder.cpp
+index f55a284..d3ed169 100644
+--- a/src/text_decoder.cpp
++++ b/src/text_decoder.cpp
+@@ -16,6 +16,7 @@ namespace qwen3_asr {
+ TextDecoder::TextDecoder() = default;
+ 
+ TextDecoder::~TextDecoder() {
++    for (auto b : packed_) ggml_backend_buffer_free(b);
+     free_kv_cache(state_.cache);
+     if (state_.sched) {
+         ggml_backend_sched_free(state_.sched);
+@@ -87,7 +88,9 @@ bool TextDecoder::load_model(const std::string & model_path) {
+         return false;
+     }
+ 
+-    state_.backend_gpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr);
++    if (!getenv("ENCODER_ONLY")) state_.backend_gpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr);
++    if (!getenv("ENCODER_ONLY")) if (!state_.backend_gpu) state_.backend_gpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU, nullptr);
++    if (state_.backend_gpu) fprintf(stderr, "text_decoder GPU selected\n");
+ 
+     std::vector<ggml_backend_t> backends;
+     std::vector<ggml_backend_buffer_type_t> backend_bufts;
+@@ -302,7 +305,9 @@ bool TextDecoder::load_tensor_data(const std::string & path, gguf_context * ctx)
+     }
+ 
+     // Try GPU device buffer (zero-copy on Apple Silicon unified memory)
+-    ggml_backend_dev_t gpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
++    ggml_backend_dev_t gpu_dev = getenv("ENCODER_ONLY") ? nullptr : ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
++    if (!getenv("ENCODER_ONLY")) if (!gpu_dev) gpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU);
++    if (gpu_dev) fprintf(stderr, "text_decoder GPU selected\n");
+     bool use_vram = gpu_dev && getenv("QWEN_USE_VRAM") != nullptr;
+     if (!use_vram && gpu_dev) {
+         const char * dev_name = ggml_backend_dev_name(gpu_dev);
+@@ -351,8 +356,41 @@ bool TextDecoder::load_tensor_data(const std::string & path, gguf_context * ctx)
+         ggml_tensor * tensor = it->second;
+         tensor->buffer = model_.buffer;
+         tensor->data = data_base + offset;
++        if (getenv("PACK") && tensor->type == GGML_TYPE_Q4_0 && tensor->ne[1] % 8 == 0 &&
++            ggml_is_matrix(tensor)) {
++            auto cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
++            auto reg = ggml_backend_dev_backend_reg(cpu);
++            auto extras = (ggml_backend_dev_get_extra_bufts_t)ggml_backend_reg_get_proc_address(
++                reg, "ggml_backend_dev_get_extra_bufts");
++            ggml_backend_buffer_type_t type = nullptr;
++            if (extras)
++                for (auto b = extras(cpu); b && *b; ++b)
++                    if (!strcmp(ggml_backend_buft_name(*b), getenv("PACK")))
++                        type = *b;
++            if (!type) {
++                error_msg_ = "Packed backend unavailable";
++                return false;
++            }
++            auto buf = ggml_backend_buft_alloc_buffer(type, ggml_backend_buft_get_alloc_size(type, tensor));
++            if (!buf) {
++                error_msg_ = "Pack allocation failed";
++                return false;
++            }
++            packed_.push_back(buf);
++            ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++            tensor->data = nullptr;
++            tensor->buffer = nullptr;
++            if (ggml_backend_tensor_alloc(buf, tensor, ggml_backend_buffer_get_base(buf)) !=
++                    GGML_STATUS_SUCCESS ||
++                !tensor->extra) {
++                error_msg_ = "Unsupported packed matrix";
++                return false;
++            }
++            ggml_backend_tensor_set(tensor, data_base + offset, 0, ggml_nbytes(tensor));
++        }
+     }
+ 
++    fprintf(stderr, "packed=%zu backend=%s\n", packed_.size(), packed_.empty() ? "default" : getenv("PACK"));
+     return true;
+ }
+ 
+diff --git a/src/text_decoder.h b/src/text_decoder.h
+index 33417ef..4da38e5 100644
+--- a/src/text_decoder.h
++++ b/src/text_decoder.h
+@@ -173,6 +173,7 @@ private:
+     std::string error_msg_;
+     std::vector<std::string> vocab_;
+     int n_threads_ = 4;
++    std::vector<ggml_backend_buffer_t> packed_;
+ };
+ 
+ // Free model resources

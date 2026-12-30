@@ -1,5 +1,6 @@
 package ly.anoma.hex.keyboard
 
+import ly.anoma.hex.speech.PromptInspector
 import android.content.Context
 import android.content.res.ColorStateList
 import android.graphics.drawable.GradientDrawable
@@ -96,7 +97,7 @@ internal class VoiceBarView(context: Context, private val tap: () -> Unit, priva
         statusText.contentDescription = message
         val recording = phase == SpeechPhase.Opening || phase == SpeechPhase.Listening
         scope.visibility = if (recording) VISIBLE else GONE
-        if (!recording) scope.clear()
+        if (phase != SpeechPhase.Listening) scope.clear()
         check.visibility = if (phase == SpeechPhase.Transcribing) GONE else VISIBLE
         // The collapsed bar starts nothing by itself: idle, its key is the Hex key that starts a dictation.
         check.setImageResource(if (collapsed && phase == SpeechPhase.Idle) R.drawable.hex_mark else R.drawable.ic_check)
@@ -108,7 +109,7 @@ internal class VoiceBarView(context: Context, private val tap: () -> Unit, priva
         spinner.visibility = if (phase == SpeechPhase.Transcribing) VISIBLE else GONE
     }
 
-    fun setLevel(value: Float) = scope.push(value)
+    fun setLevel(value: Float, prompt: PromptInspector.Pass? = null) = scope.push(value, prompt)
 
     private fun icon(res: Int) = ImageView(context).apply { setImageResource(res); imageTintList = ColorStateList.valueOf(ink) }
     private fun shape(fill: Int, radius: Float) = GradientDrawable().apply { setColor(context.getColor(fill)); cornerRadius = radius }

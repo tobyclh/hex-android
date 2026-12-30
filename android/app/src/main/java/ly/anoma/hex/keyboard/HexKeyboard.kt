@@ -146,7 +146,7 @@ class HexKeyboard : InputMethodService() {
         }
     }
     internal val engine by lazy {
-        KeyboardEngine(InputConnectionTarget(this), feedback, { layoutLanguage }, { typingLanguage },
+        KeyboardEngine(InputConnectionTarget(this, ::editDraft, ::sendVisibleDictation), feedback, { layoutLanguage }, { typingLanguage },
             { SpatialDecoder(TypingModel.sharedAsset(assets, it)) },
             readPersonal = { PersonalWords.read(contentResolver, it, if (feedback.importedWords) ImportedWords.read(this) else emptyList()) },
             background = words,
@@ -280,9 +280,8 @@ class HexKeyboard : InputMethodService() {
         contentResolver.registerContentObserver(UserDictionary.Words.CONTENT_URI, true, dictionaryChanged)
         capture = MicCapture(applicationContext, LocalSpeech(applicationContext), DictationPlace.Keyboard, update = ::showStatus, meter = ::showLevel,
             insert = ::commitSpeech)
-        capture.preview = { text ->
-            bar?.status(SpeechPhase.Listening, text) ?: view?.preview(text)
-        }
+        capture.preview = ::previewSpeech
+        capture.discardPreview = ::discardSpeech
         // The lab off is the keyboard it always was: never touch the system's subtype list for it.
         if (feedback.voiceOnly) VoiceOnly.setEnabled(this, true)
         collapsed = opensCollapsed()
@@ -428,9 +427,10 @@ class HexKeyboard : InputMethodService() {
         // Another field never receives an old result: its dictation is kept to offer. An in-place restart on the
         // exact same editor while dictating (Compose recomposition, window resize) preserves the active dictation.
         field.started(attribute.packageName, sameField = sameEditor)
-        if (!sameEditor) capture.leave()
+        if (!sameEditor) { draft = null; capture.leave() }
         engine.startInput(attribute, keepState = sameEditor)
         inField = true
+        if (sameEditor) routeEnter(capture.phase)
     }
     override fun onStartInputView(info: EditorInfo, restarting: Boolean) {
         super.onStartInputView(info, restarting)
@@ -473,6 +473,7 @@ class HexKeyboard : InputMethodService() {
     override fun onUpdateSelection(oldSelStart: Int, oldSelEnd: Int, newSelStart: Int, newSelEnd: Int,
                                    candidatesStart: Int, candidatesEnd: Int) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
+        draft?.selection(newSelStart, newSelEnd, candidatesStart, candidatesEnd)
         engine.updateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd)
     }
 
@@ -620,10 +621,14 @@ class HexKeyboard : InputMethodService() {
      * cursor and in the selection join its hints, read once now and dropped with the dictation: never in a password,
      * email or number field, a terminal's, or one that asks not to be learned from. Nothing read is kept or logged. */
     private fun dictationOptions(): SpeechOptions {
-        val options = preferences.options(nextEnglish)
-        val editor = currentInputEditorInfo ?: return options
+        val base = preferences.options(nextEnglish)
+        val editor = currentInputEditorInfo ?: return base
         val kind = FieldTyping.of(editor.inputType, editor.imeOptions)
-        if (kind.secure || !kind.learns) return options
+        if (kind.secure || !kind.learns) return base
+        val context = if (BuildConfig.HOLIDAY && !base.translate && base.spoken == DictationLanguage.English &&
+            base.languages.size == 1 && (kind.words || kind.keyEvents) && !kind.exact && ly.anoma.hex.speech.QwenSpeech.enabled(this))
+            requestContext(editor, currentInputConnection, main) else null
+        val options = base.copy(dictationContext = context)
         val supplied = runCatching {
             editor.extras?.getStringArrayList("ly.anoma.hex.DICTATION_TERMS")?.take(32)
                 ?.filter { it.length in 2..64 && it.all { c -> c.isLetterOrDigit() || c in " .+#_-" } }
@@ -722,7 +727,16 @@ class HexKeyboard : InputMethodService() {
         bar?.removeCallbacks(pendingLeave)
         if (!switchToPreviousInputMethod()) getSystemService(InputMethodManager::class.java).showInputMethodPicker()
     }
+    // Chuchu normally intercepts Enter before the IME when its mirror is
+    // empty (also true just after a manual edit). Opt in for this connection
+    // alone while recording or waiting for a final pass.
+    private fun routeEnter(phase: SpeechPhase) {
+        if (chuchu) currentInputConnection?.performPrivateCommand(
+            "com.jossephus.chuchu.DICTATION", Bundle().apply { putBoolean("active", phase != SpeechPhase.Idle) })
+    }
+
     private fun showStatus(phase: SpeechPhase, note: String?) {
+        routeEnter(phase)
         // Hands-free dictation can outlast the display timeout; a hidden IME would cancel it.
         window?.window.keepAwake(phase)
         val spoken = speechNote(note)
@@ -751,16 +765,108 @@ class HexKeyboard : InputMethodService() {
         }
     })
     private fun showLevel(level: Float) {
-        bar?.setLevel(level); view?.setLevel(level)
+        val prompt = capture.activePrompt
+        val voice = bar
+        if (voice != null) voice.setLevel(level, prompt) else view?.setLevel(level, prompt)
     }
     /** A dictation's text, for the field it was spoken in ([spokenIn]): typed there even with the keyboard hidden, or
      * dropped when that field is gone. */
+    private var draft: LiveDraft? = null
+    private val chuchu get() = fieldPackage?.startsWith("com.jossephus.chuchu") == true
+
+    // The Chuchu connection exposes only its composing mirror between newline pads.
+    // Verify the whole mirror and a collapsed caret, not just a matching suffix.
+    private fun draftBefore(ic: android.view.inputmethod.InputConnection, length: Int): String? {
+        if (!chuchu || draft?.text.isNullOrEmpty()) return ic.getTextBeforeCursor(length, 0)?.toString()
+        val around = ic.getSurroundingText(length + 1, 1, 0) ?: return null
+        return terminalMirror(around.text.toString(), around.selectionStart, around.selectionEnd, length)
+    }
+
+    private var resumeAfter = 0L
+
+    private fun sendVisibleDictation(): Boolean {
+        if (!capture.sendVisible(field.current)) return false
+        val live = draft?.takeIf { it.field == field.current }
+        if (live != null) {
+            draft = null
+            // Chuchu has already emitted the bytes. Commit the composing
+            // span in place, never send the same string a second time.
+            if (live.text.isNotEmpty()) currentInputConnection?.finishComposingText()
+        }
+        shortcutHolds = false
+        return true
+    }
+
+    // Finish only our composing span before the keyboard or the terminal handles
+    // the key. Never delete and retype the user's correction.
+    private fun editDraft(space: Boolean) {
+        val live = draft ?: return
+        val ic = currentInputConnection ?: return
+        if (!field.takes(live.field, true, engine.secure)) return
+        if (live.text.isNotEmpty()) {
+            if (!ic.finishComposingText()) return
+            capture.editorEvent("draft_edit chars=${live.text.length}")
+        }
+        live.edit(space)
+        resumeAfter = android.os.SystemClock.uptimeMillis() + 800
+    }
+
+    // Ctrl+Backspace is consumed by Chuchu before the IME. Only an empty,
+    // newline-padded mirror proves that the previous composition has ended.
+    private fun checkTerminalEdit(live: LiveDraft, ic: android.view.inputmethod.InputConnection) {
+        if (!chuchu || live.text.isEmpty()) return
+        val around = ic.getSurroundingText(1, 1, 0) ?: return
+        if (terminalMirror(around.text.toString(), around.selectionStart, around.selectionEnd, 0) == "") {
+            capture.editorEvent("draft_mirror_cleared chars=${live.text.length}")
+            live.edit(false)
+        }
+    }
+
+    private fun previewSpeech(job: Long, spokenIn: Int, text: String) {
+        val ic = currentInputConnection ?: return
+        if (!field.takes(spokenIn, true, engine.secure) || engine.selectionStart != engine.selectionEnd) return
+        val live = draft ?: LiveDraft(job, spokenIn).also { draft = it }
+        if (live.job != job) return
+        checkTerminalEdit(live, ic)
+        if (live.edited && android.os.SystemClock.uptimeMillis() < resumeAfter) {
+            capture.editorEvent("draft_wait typing=true")
+            return
+        }
+        if (live.text.isEmpty()) engine.hardwareFinish()
+        live.update(text, chuchu,
+            { draftBefore(ic, it) }, { value ->
+                ic.setComposingText(value, 1).also { capture.editorEvent("compose accepted=$it chars=${value.length} chuchu=$chuchu") }
+            })
+        capture.editorEvent("draft chars=${live.text.length}")
+    }
+
+    private fun discardSpeech(job: Long) {
+        val live = draft?.takeIf { it.job == job } ?: return
+        val ic = currentInputConnection
+        val clear = ic != null && live.text.isNotEmpty() && field.takes(live.field, true, engine.secure) &&
+            live.owns { draftBefore(ic, it) }
+        draft = null
+        if (clear) ic?.setComposingText("", 1)
+    }
+
     private fun commitSpeech(text: String, heard: String, options: SpeechOptions, spokenIn: Int) {
-        if (field.takes(spokenIn, currentInputConnection != null, engine.secure)) insertSpoken(text, heard, options)
-        else keep(text, heard, options, field.appOf(spokenIn))
+        val live = draft?.takeIf { it.field == spokenIn }
+        val ic = currentInputConnection
+        val eligible = ic != null && field.takes(spokenIn, true, engine.secure) &&
+            engine.selectionStart == engine.selectionEnd
+        if (eligible && live != null) checkTerminalEdit(live, checkNotNull(ic))
+        val canInsert = eligible && live?.owns { draftBefore(checkNotNull(ic), it) } != false
+        val remaining = live?.remainder(text) ?: text
+        if (live != null) draft = null
+        capture.editorEvent("final_editor can_insert=$canInsert chuchu=$chuchu")
+        val written = if (live?.edited == true) options.copy(learnFixes = false, beforeEdit = null) else options
+        if (remaining.isNotBlank()) {
+            if (canInsert) insertSpoken(remaining, heard, written, live?.text.orEmpty(), chuchu && live?.terminalSpace == true)
+            else keep(remaining, heard, written, field.appOf(spokenIn))
+        } else if (canInsert && !live?.text.isNullOrEmpty()) ic?.setComposingText("", 1)
         leaveVoiceOnly()
     }
-    private fun insertSpoken(text: String, heard: String, options: SpeechOptions) {
+    private fun insertSpoken(text: String, heard: String, options: SpeechOptions, composingDraft: String = "", terminalSpace: Boolean = false) {
         // Read now, so a toggle or text changed while it transcribed applies to this dictation. Hex's own
         // fields, such as Settings' practice box, never get the signature.
         val own = currentInputEditorInfo?.packageName == packageName
@@ -768,7 +874,7 @@ class HexKeyboard : InputMethodService() {
             preferences.signatureSameLine)
         engine.insertDictation(signed ?: text, if (options.translate) "en" else options.spoken.code, signed != null,
             heard, options.learnFixes && preferences.learnFixes && !options.translate && options.beforeEdit == null,
-            if (signed == null) options.beforeEdit else null)
+            if (signed == null) options.beforeEdit else null, composingDraft, terminalSpace)
     }
 
     /** A dictation whose field went away, held in memory only for [KEPT_MS], never written to disk, the clipboard or a
@@ -825,7 +931,7 @@ class HexKeyboard : InputMethodService() {
         // The chord's Space may lift elsewhere: a later plain Space must neither be swallowed nor finish a dictation.
         shortcutDown = KeyEvent.KEYCODE_UNKNOWN; shortcutHolds = false
         clearInline(); view?.reset(); view?.cancelGestures(); engine.leave(); nextEnglish = null
-        if (fieldGone) capture.leave() else finishSpeech()
+        if (fieldGone) { draft?.let { discardSpeech(it.job) }; capture.leave() } else finishSpeech()
         if (kept?.offered == true) { dropKept(); view?.notice(null) }
     }
     // Labs › Keyboard › Emoji search: Back while it is open leaves the search and the panel for the letters, typing into
@@ -843,9 +949,20 @@ class HexKeyboard : InputMethodService() {
     }
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
         if (keyCode == KeyEvent.KEYCODE_BACK && view?.searchingEmoji == true) { event.startTracking(); return true }
+        if (HardwareKeyboard.sends(keyCode, event.metaState, event.repeatCount) && view?.searchingEmoji != true)
+            sendVisibleDictation() // Let the editor receive the original key pair exactly once.
         // Labs › Keyboard › Hardware keyboard: Ctrl+Space (or the shortcut picked) dictates and, in a field Hex can
         // correct, letters, spaces and marks are typed through its own model; every other key stays the app's. The
         // lab off, no key is looked at.
+        if (draft != null && !KeyEvent.isModifierKey(keyCode) &&
+            !HardwareKeyboard.dictates(keyCode, event.metaState, feedback.hardwareShortcut)) {
+            val char = event.unicodeChar
+            if (char >= 32 || keyCode == KeyEvent.KEYCODE_DEL || keyCode == KeyEvent.KEYCODE_FORWARD_DEL ||
+                keyCode in KeyEvent.KEYCODE_DPAD_UP..KeyEvent.KEYCODE_DPAD_RIGHT ||
+                keyCode == KeyEvent.KEYCODE_MOVE_HOME || keyCode == KeyEvent.KEYCODE_MOVE_END) {
+                editDraft(char > 32 && !event.isCtrlPressed)
+            }
+        }
         if (keysOfHardwareKeyboard()) {
             if (shortcutDown == keyCode && keyCode != KeyEvent.KEYCODE_UNKNOWN && event.repeatCount > 0) return true
             when (HardwareKeyboard.action(keyCode, event.metaState, event.unicodeChar, feedback.hardwareShortcut)) {

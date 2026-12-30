@@ -1,0 +1,114 @@
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -1551,12 +1551,16 @@
+         int split_backend_id = split->backend_id;
+         ggml_backend_t split_backend = sched->backends[split_backend_id];
+ 
++        const bool trace = getenv("HEX_SPLITS") != nullptr;
++        int64_t begin = trace ? ggml_time_us() : 0;
++        size_t bytes = 0;
+         // copy the input tensors to the split backend
+         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+             ggml_backend_t input_backend = ggml_backend_sched_get_tensor_backend(sched, split->inputs[input_id]);
+             struct ggml_tensor * input = split->inputs[input_id];
+             struct ggml_tensor * input_cpy = tensor_copy(input, split_backend_id, sched->cur_copy);
+ 
++            if (trace) bytes += ggml_nbytes(input);
+             if (input->flags & GGML_TENSOR_FLAG_INPUT) {
+                 // inputs from the user must be copied immediately to prevent the user overwriting the data before the copy is done
+                 if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+@@ -1675,7 +1679,13 @@
+         }
+ 
+         if (!sched->callback_eval) {
++            if (trace || getenv("GGML_VK_PERF_LOGGER")) ggml_backend_synchronize(split_backend);
++            int64_t start = trace ? ggml_time_us() : 0;
+             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
++            if (trace) {
++                ggml_backend_synchronize(split_backend);
++                fprintf(stderr, "SPLIT %s %d %zu %lld %lld %s\n",ggml_backend_name(split_backend),split->graph.n_nodes,bytes,(long long)(start-begin),(long long)(ggml_time_us()-start),ggml_op_name(split->graph.nodes[0]->op));
++            }
+             if (ec != GGML_STATUS_SUCCESS) {
+                 return ec;
+             }
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1,4 +1,6 @@
+ #include "ggml-vulkan.h"
++extern const unsigned char hex_mm[];
++extern const unsigned int hex_mm_len;
+ #include <vulkan/vulkan_core.h>
+ #if defined(GGML_VULKAN_RUN_TESTS) || defined(GGML_VULKAN_CHECK_RESULTS)
+ #include <chrono>
+@@ -856,6 +858,7 @@
+     vk_pipeline pipeline_concat_i8, pipeline_concat_i16, pipeline_concat_i32, pipeline_concat_i64;
+     vk_pipeline pipeline_upscale_nearest_f32, pipeline_upscale_bilinear_f32, pipeline_upscale_bicubic_f32, pipeline_upscale_bilinear_antialias_f32;
+     vk_pipeline pipeline_scale_f32;
++    vk_pipeline hex_q4, hex_q8;
+     vk_pipeline pipeline_log[2];
+     vk_pipeline pipeline_tri[2];
+     vk_pipeline pipeline_diag[2];
+@@ -5307,6 +5310,10 @@
+     ggml_vk_create_pipeline(device, device->pipeline_upscale_bicubic_f32, "upscale_f32", upscale_f32_len, upscale_f32_data, "main", 2, sizeof(vk_op_upscale_push_constants), {512, 1, 1}, {GGML_SCALE_MODE_BICUBIC}, 1);
+     ggml_vk_create_pipeline(device, device->pipeline_upscale_bilinear_antialias_f32, "upscale_f32", upscale_f32_len, upscale_f32_data, "main", 2, sizeof(vk_op_upscale_push_constants), {512, 1, 1}, {GGML_SCALE_MODE_BILINEAR | GGML_SCALE_FLAG_ANTIALIAS}, 1);
+ 
++    if (getenv("HEX_MM") && device->fp16) {
++        ggml_vk_create_pipeline(device, device->hex_q4, "hex_q4", hex_mm_len, hex_mm, "main", 3, sizeof(vk_mat_mat_push_constants), {32,4,1}, {4}, 1);
++        ggml_vk_create_pipeline(device, device->hex_q8, "hex_q8", hex_mm_len, hex_mm, "main", 3, sizeof(vk_mat_mat_push_constants), {32,4,1}, {8}, 1);
++    }
+     ggml_vk_create_pipeline(device, device->pipeline_scale_f32, "scale_f32", scale_f32_len, scale_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
+ 
+     ggml_vk_create_pipeline(device, device->pipeline_log[0], "log_f32", log_f32_len, log_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
+@@ -8884,7 +8891,14 @@
+     const uint64_t y_ne = padded_n * ne10 * ne12 * ne13;
+     const uint64_t d_ne = ggml_nelements(dst);
+ 
+-    const uint32_t split_k = ggml_vk_guess_split_k(ctx, ne01, ne11, ne10, disable_split_k, pipeline);
++    const bool direct = ctx->device->hex_q4 && !qx_needs_dequant && !qy_needs_dequant &&
++        !quantize_y && y_f32_kernel && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
++        ne10 % 32 == 0 && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) &&
++        ggml_is_contiguous(dst) && dst->type == GGML_TYPE_F32 &&
++        ggml_nbytes(src0) <= ctx->device->properties.limits.maxStorageBufferRange &&
++        (src0->type == GGML_TYPE_Q4_0 || src0->type == GGML_TYPE_Q8_0);
++    if (direct) pipeline = src0->type == GGML_TYPE_Q4_0 ? ctx->device->hex_q4 : ctx->device->hex_q8;
++    const uint32_t split_k = direct ? 1 : ggml_vk_guess_split_k(ctx, ne01, ne11, ne10, disable_split_k, pipeline);
+ 
+     const uint64_t qx_sz = ggml_type_size(src0->type) * x_ne / ggml_blck_size(src0->type);
+     const uint64_t qy_sz = ggml_type_size(src1->type) * y_ne / ggml_blck_size(src1->type);
+--- a/src/qwen3_asr.cpp
++++ b/src/qwen3_asr.cpp
+@@ -193,7 +193,7 @@
+     
+     result.t_total_ms = get_time_ms() - t_total_start;
+     
+-    if (params.print_timing) {
++    if (params.print_timing || getenv("HEX_TIMING")) {
+         GGML_LOG_INFO("%s: [Timing]\n", __func__);
+         GGML_LOG_INFO("    Mel spectrogram: %lld ms\n", static_cast<long long>(result.t_mel_ms));
+         GGML_LOG_INFO("    Audio encoding:  %lld ms\n", static_cast<long long>(result.t_encode_ms));
+--- a/src/audio_encoder.cpp
++++ b/src/audio_encoder.cpp
+@@ -61,8 +61,8 @@
+         return false;
+     }
+ 
+-    state_.backend_gpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr);
+-    if (!state_.backend_gpu) state_.backend_gpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU, nullptr);
++    if (!getenv("HEX_CPU_ENCODER")) state_.backend_gpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr);
++    if (!getenv("HEX_CPU_ENCODER") && !state_.backend_gpu) state_.backend_gpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU, nullptr);
+     if (state_.backend_gpu) fprintf(stderr, "audio_encoder GPU selected\n");
+ 
+     std::vector<ggml_backend_t> backends;
+--- a/src/gguf_loader.cpp
++++ b/src/gguf_loader.cpp
+@@ -264,8 +264,8 @@
+     }
+ 
+     // Try GPU device buffer (zero-copy on Apple Silicon unified memory)
+-    ggml_backend_dev_t gpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+-    if (!gpu_dev) gpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU);
++    ggml_backend_dev_t gpu_dev = getenv("HEX_CPU_ENCODER") ? nullptr : ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
++    if (!getenv("HEX_CPU_ENCODER") && !gpu_dev) gpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU);
+     if (gpu_dev) fprintf(stderr, "gguf_loader GPU selected\n");
+     bool use_vram = gpu_dev && getenv("QWEN_USE_VRAM") != nullptr;
+     if (!use_vram && gpu_dev) {

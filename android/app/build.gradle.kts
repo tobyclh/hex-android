@@ -110,6 +110,7 @@ android {
         buildConfigField("String", "FEEDBACK_KEY", "\"$feedbackKey\"")
         // Labs › Diagnostics: Hex Preview and debug builds (below), never the Play release.
         buildConfigField("boolean", "DIAGNOSTICS", "false")
+        buildConfigField("boolean", "HOLIDAY", "false")
         ndk { abiFilters += "arm64-v8a" }
         externalNativeBuild.cmake {
             arguments += listOf("-DANDROID_STL=c++_static", "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON")
@@ -135,7 +136,12 @@ android {
         }
     }
     buildTypes {
-        debug { applicationIdSuffix = ".holiday"; buildConfigField("boolean", "DIAGNOSTICS", "true") }
+        debug {
+            applicationIdSuffix = ".holiday"
+            externalNativeBuild.cmake.arguments += "-DHEX_HOLIDAY=ON"
+            buildConfigField("boolean", "DIAGNOSTICS", "true")
+            buildConfigField("boolean", "HOLIDAY", "true")
+        }
         release {
             isDebuggable = false
             isJniDebuggable = false
@@ -143,6 +149,17 @@ android {
             isShrinkResources = true
             signingConfig = signingConfigs.getByName("upload")
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+        }
+        // Daily test APK. Update Holiday in place with the same key and release optimizations.
+        create("optimized") {
+            initWith(getByName("release"))
+            externalNativeBuild.cmake.arguments += "-DHEX_HOLIDAY=ON"
+            signingConfig = signingConfigs.getByName("debug")
+            applicationIdSuffix = ".holiday"
+            matchingFallbacks += "release"
+            buildConfigField("boolean", "DIAGNOSTICS", "true")
+            buildConfigField("boolean", "HOLIDAY", "true")
+            proguardFiles("holiday-rules.pro")
         }
         // Hex Preview: the release build as an APK outside Google Play, beside the Play app, with its own updater
         // (src/preview). Play builds get src/play's empty one: Google Play forbids an app updating itself.
@@ -155,6 +172,12 @@ android {
             buildConfigField("boolean", "DIAGNOSTICS", "true")
         }
     }
+    sourceSets["optimized"].apply {
+        java.srcDir("src/play/java")
+        res.srcDir("src/debug/res")
+        assets.srcDirs("src/debug/assets", "src/diagnostics/assets")
+        jniLibs.srcDirs(layout.buildDirectory.dir("qwenJni"), layout.buildDirectory.dir("holidayJni"))
+    }
     sourceSets["debug"].java.srcDir("src/play/java")
     sourceSets["release"].java.srcDir("src/play/java")
     // Labs › Diagnostics' speed-test clip ships only where the page does.
@@ -164,7 +187,7 @@ android {
     buildFeatures { compose = true; buildConfig = true }
     // TypingModel.asset maps each typing file through openFd, which fails on a compressed asset (TypingAssetsTest).
     // Labs › Dictation sounds hands SoundPool each sound through openFd too.
-    androidResources { noCompress += listOf("bin", "hextm", "valid", "capitals", "spellings", "wav") }
+    androidResources { noCompress += listOf("gguf", "bin", "hextm", "valid", "capitals", "spellings", "wav") }
     sourceSets["main"].assets.srcDir(modelAssets)
     sourceSets["main"].assets.srcDir(soundAssets)
     // The same plain-text Android policy ships in Settings and in the Play listing drafts.
@@ -218,7 +241,7 @@ tasks.named("preBuild").configure { dependsOn(prepareSpeechModel, prepareDictati
 // Every native library the APK ships, Hex's own and AndroidX's prebuilt ones, gets the check Hex's get when they are built
 // (src/main/cpp/check-imports.cmake): no call that starts, replaces or traces a process or loads a shared object, and
 // nothing exported but JNI entry points.
-tasks.matching { it.name.matches(Regex("merge(Debug|Release|Preview)NativeLibs")) }.configureEach {
+tasks.matching { it.name.matches(Regex("merge(Debug|Release|Preview|Optimized)NativeLibs")) }.configureEach {
     val script = file("src/main/cpp/check-imports.cmake")
     val cmake = android.sdkDirectory.resolve("cmake/3.22.1/bin/cmake")
     val nm = android.ndkDirectory.resolve("toolchains/llvm/prebuilt").listFiles().orEmpty().map { it.resolve("bin/llvm-nm") }
@@ -244,6 +267,7 @@ dependencies {
     // The keyboard's emoji panel (Apache 2.0): categories, recents and skin tones, all kept on the device.
     implementation("androidx.emoji2:emoji2-emojipicker:1.7.0")
     testImplementation("junit:junit:4.13.2")
+    add("testOptimizedImplementation", "org.robolectric:robolectric:4.16")
 }
 
 // Separate from Whisper's ggml, which uses a different revision.
@@ -255,4 +279,44 @@ val holidayNative by tasks.registering(Exec::class) {
     outputs.file(layout.buildDirectory.file("holidayJni/arm64-v8a/libholiday.so"))
 }
 android.sourceSets["debug"].jniLibs.srcDir(layout.buildDirectory.dir("holidayJni"))
-tasks.matching { it.name == "mergeDebugJniLibFolders" }.configureEach { dependsOn(holidayNative) }
+tasks.matching { it.name in setOf("mergeDebugJniLibFolders", "mergeOptimizedJniLibFolders") }.configureEach { dependsOn(holidayNative) }
+
+// Isolate Qwen's pinned ggml revision and export only JNI entry points.
+val qwenNative by tasks.registering(Exec::class) {
+    workingDir(rootProject.projectDir)
+    commandLine("bash", "cleanup/asr-lab/jni/build.sh")
+    inputs.dir(rootProject.file("cleanup/asr-lab/jni"))
+    inputs.file(rootProject.file("cleanup/asr-lab/android.patch"))
+    inputs.files("src/main/cpp/ggml-no-debugger.patch", "src/main/cpp/check-imports.cmake")
+    outputs.file(layout.buildDirectory.file("qwenJni/arm64-v8a/libhexqwen.so"))
+}
+android.sourceSets["debug"].jniLibs.srcDir(layout.buildDirectory.dir("qwenJni"))
+tasks.matching { it.name in setOf("mergeDebugJniLibFolders", "mergeOptimizedJniLibFolders") }.configureEach { dependsOn(qwenNative) }
+
+// Share the desktop schema-3 decoder with Holiday, without linking its app or audio backends.
+val taggerNative by tasks.registering(Exec::class) {
+    workingDir(rootProject.projectDir)
+    commandLine("bash", "cleanup/tagger/build.sh")
+    inputs.files(rootProject.fileTree("cleanup/tagger") { include("src/**", "Cargo.*", "build.*") })
+    inputs.dir(rootProject.file("../src/dictation/cleanup"))
+    inputs.files(rootProject.fileTree("../src/dictation") { include("english_casing.rs", "short_terms.rs", "screen_vocabulary.rs") })
+    outputs.file(layout.buildDirectory.file("taggerJni/arm64-v8a/libhextagger.so"))
+}
+val taggerAssets by tasks.registering(Exec::class) {
+    workingDir(rootProject.projectDir)
+    commandLine("bash", "cleanup/tagger/assets.sh")
+    inputs.file(rootProject.file("cleanup/tagger/assets.sh"))
+    outputs.dir(layout.buildDirectory.dir("taggerAssets"))
+}
+for (variant in listOf("debug", "optimized")) {
+    android.sourceSets[variant].jniLibs.srcDir(layout.buildDirectory.dir("taggerJni"))
+    android.sourceSets[variant].assets.srcDir(layout.buildDirectory.dir("taggerAssets"))
+    val name = variant.replaceFirstChar(Char::uppercaseChar)
+    tasks.matching { it.name == "merge${name}JniLibFolders" }.configureEach { dependsOn(taggerNative) }
+    tasks.matching { it.name == "pre${name}Build" }.configureEach { dependsOn(taggerAssets) }
+}
+
+// Optional local debug bundle for offline English. ModelStore checks its pinned digest before use.
+providers.environmentVariable("HEX_ENGLISH_ASSETS").orNull?.let {
+    android.sourceSets["debug"].assets.srcDir(file(it))
+}

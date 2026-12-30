@@ -1,0 +1,267 @@
+package ly.anoma.hex.speech
+
+/** One owner per microphone ticket. All calls run on its transcription queue.
+ * Input snapshots start at sample zero. Only a completed segment advances offset. */
+internal class QwenSession @JvmOverloads constructor(private val fast: Boolean = false, private val decode: (ShortArray, Boolean) -> String?) {
+    var trace: ((String) -> Unit)? = null
+    var detector: ((ShortArray, Int) -> Boolean?)? = null
+    var hints: QwenHints? = null
+    var confirmedSilence = false
+        private set
+    private var detectedAt = -1
+    private var checked = 0
+    private var heard = false
+    private var pass = 0
+
+    private fun infer(chunk: ShortArray, first: Int, partial: Boolean, kind: String): String? {
+        val id = ++pass
+        trace?.invoke("infer_start pass=$id kind=$kind first=$first end=${first + chunk.size}")
+        try {
+            val result = decode(chunk, partial)
+            trace?.invoke("infer_end pass=$id text=$result")
+            return result
+        } catch (e: Throwable) {
+            trace?.invoke("infer_end pass=$id error=${e.javaClass.simpleName}")
+            throw e
+        }
+    }
+
+    private var offset = 0
+    private val written = mutableListOf<String>()
+    // Offset of the last character at each forced audio cut in the raw
+    // joined text. A sustained pause is a different kind of boundary.
+    private var writtenLength = 0
+    private val cuts = mutableSetOf<Int>()
+    val forcedCuts: Set<Int> get() = cuts
+    private var lastSpeechStart = 0
+
+    private fun detect(pcm: ShortArray, first: Int, base: Int, kind: String): Boolean? {
+        val check = detector ?: return null
+        val start = System.nanoTime()
+        val speech = check(pcm, first)
+        trace?.invoke("vad kind=$kind first=${base + first} end=${base + pcm.size} speech=$speech ns=${System.nanoTime() - start}")
+        if (speech == null) detector = null
+        return speech
+    }
+
+    // Steady room noise can cross the volume threshold many times a second.
+    // Once speech has been heard, use a long, completely speech-free suffix
+    // as a boundary too. Leave 750 ms of context on each side of the gap.
+    private fun quietTail(pcm: ShortArray): Pair<Int, Int>? {
+        val size = pcm.size - offset
+        if (!heard || offset != detectedAt || size <= checked || size !in 3 * rate until block) return null
+        val first = pcm.size - 5 * rate / 2
+        if (detect(pcm, first, 0, "pause") != false) return null
+        return first + contextSamples to pcm.size - contextSamples
+    }
+
+    // Each preview extends the same audio. A positive result remains valid
+    // for that prefix. After a negative, check new audio with overlap for
+    // words spanning snapshots. Always verify a negative on the full chunk
+    // before sealing it. A forced cut can be shorter than the last preview.
+    private fun containsSpeech(pcm: ShortArray, complete: Boolean): Boolean {
+        if (detector == null) return true
+        val growing = offset == detectedAt && pcm.size >= checked
+        if (growing && heard) return true
+        val first = if (growing && !complete) maxOf(0, checked - contextSamples) else 0
+        val speech = detect(pcm, first, offset, if (complete) "full" else "preview")
+        confirmedSilence = speech == false && written.isEmpty()
+        if (speech == null) return true
+        detectedAt = offset
+        checked = pcm.size
+        heard = speech
+        return speech
+    }
+
+    fun update(pcm: ShortArray, final: Boolean): String? {
+        if (pcm.size < offset) return null
+        val previous = offset
+        val limit = if (fast) 6 * rate else block
+        var paused = false
+        while (offset < pcm.size) {
+            val gap = if (fast) null else pause(pcm, offset, minOf(pcm.size, offset + limit))
+                ?: if (!final) quietTail(pcm) else null
+            if (gap == null && pcm.size - offset < limit) break
+            val end = gap?.first ?: boundary(pcm, offset, limit, if (fast) 2 else 4)
+            val chunk = pcm.copyOfRange(offset, end)
+            if (audible(chunk) && containsSpeech(chunk, complete = true)) {
+                val text = infer(chunk, offset, false, "seal")?.trim()
+                // A failed partial must not disable every later update. Leave the
+                // offset untouched so the next pass can retry the missing audio.
+                if (text.isNullOrEmpty()) return null
+                lastSpeechStart = offset
+                if (written.isNotEmpty()) writtenLength++
+                writtenLength += text.length
+                if (gap == null && !fast) cuts.add(writtenLength - 1)
+                written.add(text)
+                hints?.let {
+                    val added = it.after(text)
+                    trace?.invoke("continuation chars=$added")
+                }
+            }
+            if (gap != null) trace?.invoke("skip_silence first=$end end=${gap.second}")
+            offset = gap?.second ?: end
+            paused = gap != null
+        }
+        // A new partial may already be obsolete by the time this segment finishes.
+        // Leave the tail for the next snapshot or for the final request.
+        if (!final && previous != offset && !paused) return written.joinToString(" ").ifBlank { null }
+        val tail = pcm.copyOfRange(offset, pcm.size)
+        if (!audible(tail)) return written.joinToString(" ").ifBlank { null }
+        if (!final && tail.size < (if (fast) rate / 2 else rate * 5 / 4)) return written.joinToString(" ").ifBlank { null }
+        // Do not feed 10-15 seconds of accumulated background noise into
+        // the first preview after a pause. Advance only after a full check.
+        val advance = !final && tail.size >= 3 * rate
+        if (!containsSpeech(tail, complete = final || advance)) {
+            if (advance) {
+                val next = pcm.size - contextSamples
+                trace?.invoke("skip_noise first=$offset end=$next")
+                offset = next
+            }
+            return written.joinToString(" ").ifBlank { null }
+        }
+        val text = infer(tail, offset, !final, if (final) "final" else "preview")?.trim()
+        if (!text.isNullOrEmpty()) return (written + text).joinToString(" ")
+        // A short trailing breath can pass the energy gate but yield no tokens.
+        // Retry with the preceding phrase before falling back to the entire recording.
+        if (!fast || !final || written.isEmpty()) return null
+        val joined = infer(pcm.copyOfRange(lastSpeechStart, pcm.size), lastSpeechStart, false, "retry")
+            ?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        return (written.dropLast(1) + joined).joinToString(" ")
+    }
+
+    companion object {
+        const val rate = 16000
+        const val block = 16 * rate
+        private const val contextSamples = rate * 3 / 4
+        // A sustained quiet stretch separates utterances. Retain soft consonants on
+        // both sides. When speech resumes the next pass starts near that speech,
+        // rather than feeding Qwen all the preceding silence again.
+        private fun pause(pcm: ShortArray, start: Int, stop: Int): Pair<Int, Int>? {
+            val frame = rate / 50
+            val quiet = rate * 12 / 10
+            if (stop - start < quiet) return null
+            var since = start
+            for (i in start..stop - frame step frame) {
+                var energy = 0L
+                for (j in i until i + frame) energy += pcm[j].toLong() * pcm[j]
+                if (energy > 131L * 131 * frame) {
+                    if (i - since >= quiet) return cut(start, since, i)
+                    since = i + frame
+                }
+            }
+            return if (stop - since >= quiet) cut(start, since, stop) else null
+        }
+
+        private fun cut(start: Int, since: Int, until: Int): Pair<Int, Int> =
+            (if (since == start) start else since + rate / 2) to (until - rate * 3 / 10)
+
+        private fun audible(samples: ShortArray): Boolean {
+            var energy = 0L
+            for (i in samples.indices) {
+                val v = samples[i].toLong()
+                energy += v * v
+                if ((i + 1) % 320 == 0 || i == samples.lastIndex) {
+                    if (energy > 131L * 131 * (i % 320 + 1)) return true
+                    energy = 0
+                }
+            }
+            return false
+        }
+
+        // Split near the quietest 160 ms of the last few seconds. Keep every sample.
+        private fun boundary(pcm: ShortArray, start: Int, limit: Int, searchSeconds: Int): Int {
+            var best = Long.MAX_VALUE
+            var end = start + limit
+            for (i in start + limit - searchSeconds * rate..start + limit - 2560 step 320) {
+                var energy = 0L
+                for (j in i until i + 2560) energy += pcm[j].toLong() * pcm[j]
+                if (energy <= best) { best = energy; end = i + 1280 }
+            }
+            return end
+        }
+    }
+}
+
+/** One recording only. Preserve configured vocabulary and reset the short
+ * hint at every seal. Nothing from a disposable preview is fed back to ASR. */
+internal class QwenHints @JvmOverloads constructor(
+    private val vocabulary: String,
+    private val context: DictationContext? = null,
+    private val count: (ByteArray) -> Int = { it.size },
+    private val trace: ((String) -> Unit)? = null,
+) {
+    private var used = 0
+    private val original by lazy { pack() }
+    private var continued: ByteArray? = null
+    val bytes: ByteArray get() = continued ?: original
+
+    // Called inside QwenSpeech.using after load. Use the exact tokenizer of the loaded GGUF.
+    private fun pack(): ByteArray {
+        val snapshot = context?.freeze()
+        val phrases = snapshot?.phrases.orEmpty()
+        val contextual = !snapshot?.terms.isNullOrEmpty() || phrases.isNotEmpty()
+        val limit = if (contextual) 25 else 90
+        var prompt = ""
+        fun append(value: String, budget: Int): Boolean {
+            val next = if (prompt.isEmpty()) value else "$prompt, $value"
+            val tokens = count(next.toByteArray())
+            if (tokens !in 1..budget) return false
+            prompt = next
+            used = tokens
+            return true
+        }
+        val terms = (snapshot?.terms.orEmpty() + vocabulary.split(", ")).filter { it.isNotBlank() }
+            .distinctBy { it.lowercase() }
+        val reserved = if (phrases.isEmpty()) limit else 15
+        var accepted = 0
+        for (term in terms) {
+            if (used >= reserved) break
+            if (append(term, reserved)) accepted++
+        }
+        var excerpts = 0
+        for (phrase in phrases) {
+            if (limit - used < 4 || excerpts >= 2) break
+            val words = phrase.trim().split(' ').take(12)
+            for (size in words.size downTo 2) {
+                if (append(words.take(size).joinToString(" "), limit)) {
+                    excerpts++
+                    break
+                }
+            }
+        }
+        if (snapshot != null) {
+            val reply = when {
+                !snapshot.replied -> "missing"
+                !contextual -> "empty"
+                else -> "received"
+            }
+            trace?.invoke("context terms=$accepted excerpts=$excerpts tokens=$used reply=$reply")
+        }
+        return prompt.toByteArray()
+    }
+
+    // Very short breaths can make the decoder recite the system prompt. Require
+    // both implausible speech density and a near-complete match. Case, spacing,
+    // hyphenation and a number transcribed in words can differ in the echo.
+    fun echoesPrompt(text: String, samples: Int): Boolean {
+        if (bytes.isEmpty() || text.length < 32) return false
+        val heard = text.filter(Char::isLetterOrDigit).lowercase()
+        if (heard.length < 32 || heard.length * 16000L <= samples * 32L) return false
+        val prompt = bytes.decodeToString().filter(Char::isLetterOrDigit).lowercase()
+        if (prompt.length < 32) return false
+        val prefix = prompt.commonPrefixWith(heard).length
+        val suffix = prompt.drop(prefix).commonSuffixWith(heard.drop(prefix)).length
+        return (prefix + suffix) * 5 >= maxOf(prompt.length, heard.length) * 4
+    }
+
+    fun after(segment: String): Int {
+        continued = null
+        val cue = EnglishProse.continuationHint(segment) ?: return 0
+        val prefix = original
+        val suffix = cue.toByteArray()
+        if (used + 2 + suffix.size > 90) return 0
+        continued = if (prefix.isEmpty()) suffix else prefix + ", ".toByteArray() + suffix
+        return cue.length
+    }
+}

@@ -52,6 +52,8 @@
     <string name="keyboard_space_dictate_action">Dictate</string>
     <string name="keyboard_transcribing">Transcribing</string>
     <string name="keyboard_recording">Recording</string>
+    <string name="qwen_waiting_for_prompt" translatable="false">Waiting for prompt…</string>
+    <string name="qwen_no_prompt" translatable="false">No prompt</string>
     <string name="keyboard_literal" translatable="false">“%1$s”</string>
     <string name="keyboard_keep">Keep %1$s</string>
     <string name="keyboard_suggest">Suggest %1$s</string>

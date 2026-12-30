@@ -1,0 +1,264 @@
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -515,6 +515,10 @@
+     int ith;
+ };
+ 
++int hex_worker_tid(struct ggml_threadpool *pool, int worker) {
++    return pthread_gettid_np(pool->workers[worker].thrd);
++}
++
+ // Helpers for polling loops
+ #if defined(__aarch64__) && ( defined(__clang__) || defined(__GNUC__) )
+ static inline void ggml_thread_cpu_relax(void) {
+--- a/include/qwen3_asr.h
++++ b/include/qwen3_asr.h
+@@ -52,6 +52,13 @@
+ // Main ASR class that orchestrates the full pipeline
+ class Qwen3ASR {
+ public:
++    void clear_recording() {
++        windows_.clear();
++        encoder_.conv_cache.clear();
++        prefix_.clear();
++        prior_audio_.clear();
++        draft_.clear();
++    }
+     std::vector<int32_t> hints;
+     std::string piece(int32_t id) const { return decoder_.decode_token(id); }
+     bool (*cancelled)() = nullptr;
+@@ -105,9 +112,12 @@
+     int32_t sample_greedy(const float * logits, int32_t vocab_size);
+     
+     // Components
++    std::unique_ptr<ggml_threadpool, decltype(&ggml_threadpool_free)> pool_{nullptr, ggml_threadpool_free};
++    int pool_threads_ = 0;
+     AudioEncoder encoder_;
+     struct Window {std::vector<float> mel, features;};
+     std::vector<Window> windows_;
++    std::vector<int32_t> draft_;
+     std::vector<int32_t> prefix_;
+     std::vector<float> prior_audio_;
+     int capacity_=0;
+--- a/src/audio_encoder.cpp
++++ b/src/audio_encoder.cpp
+@@ -357,6 +357,7 @@
+     
+     std::vector<float> all_conv_outputs;
+     all_conv_outputs.reserve(total_output_frames * n_state);
++    int hits = 0;
+     
+     for (int chunk_idx = 0; chunk_idx < n_chunks; ++chunk_idx) {
+         QWEN3_TIMER("audio_encoding.conv_chunk");
+@@ -364,6 +365,24 @@
+         int chunk_len = chunk_lengths[chunk_idx];
+         int chunk_out_len = chunk_output_lengths[chunk_idx];
+         
++        std::vector<float> chunk_mel(n_mel * chunk_len);
++        for (int m = 0; m < n_mel; ++m) {
++            for (int f = 0; f < chunk_len; ++f) {
++                chunk_mel[f + m * chunk_len] = mel_data[m * n_frames + chunk_start + f];
++            }
++        }
++
++        // Convolutions are independent per second. The transformer still sees
++        // the original eight-second context. Never reuse renormalized inputs.
++        const auto slot = size_t(conv_base + chunk_idx);
++        if (conv_cache.size() <= slot) conv_cache.resize(slot + 1);
++        auto &entry = conv_cache[slot];
++        if (!entry.output.empty() && entry.mel == chunk_mel) {
++            all_conv_outputs.insert(all_conv_outputs.end(), entry.output.begin(), entry.output.end());
++            ++hits;
++            continue;
++        }
++
+         ggml_cgraph * gf_conv = build_graph_conv(chunk_len);
+         
+         if (!ggml_backend_sched_alloc_graph(state_.sched, gf_conv)) {
+@@ -378,13 +397,6 @@
+             return false;
+         }
+         
+-        std::vector<float> chunk_mel(n_mel * chunk_len);
+-        for (int m = 0; m < n_mel; ++m) {
+-            for (int f = 0; f < chunk_len; ++f) {
+-                chunk_mel[f + m * chunk_len] = mel_data[m * n_frames + chunk_start + f];
+-            }
+-        }
+-        
+         ggml_backend_tensor_set(mel_tensor, chunk_mel.data(), 0, n_mel * chunk_len * sizeof(float));
+         
+         if (ggml_backend_sched_graph_compute(state_.sched, gf_conv) != GGML_STATUS_SUCCESS) {
+@@ -417,10 +429,13 @@
+         }
+         
+         all_conv_outputs.insert(all_conv_outputs.end(), chunk_output.begin(), chunk_output.end());
+-        
+-        ggml_backend_sched_reset(state_.sched);
+-    }
+-    
++        entry.mel = std::move(chunk_mel);
++        entry.output = std::move(chunk_output);
++        
++        ggml_backend_sched_reset(state_.sched);
++    }
++    
++    fprintf(stderr, "conv_hits=%d/%d\n", hits, n_chunks);
+     int64_t n_ctx = total_output_frames;
+     
+     state_.compute_meta.resize(ggml_tensor_overhead() * QWEN3_ASR_MAX_NODES + ggml_graph_overhead());
+--- a/src/audio_encoder.h
++++ b/src/audio_encoder.h
+@@ -1,4 +1,5 @@
+ #pragma once
++#include <ggml-cpu.h>
+ 
+ #include "qwen3asr_win_export.h"
+ #include "gguf_loader.h"
+@@ -20,11 +21,18 @@
+ 
+ class AudioEncoder {
+ public:
++    struct ConvChunk { std::vector<float> mel, output; };
++    std::vector<ConvChunk> conv_cache;
++    int conv_base = 0;
+     AudioEncoder();
+     ~AudioEncoder();
+     
+     bool load_model(const std::string & model_path);
+     void set_n_threads(int n_threads);
++    void set_pool(ggml_threadpool_t pool, ggml_abort_callback abort, void *data) {
++        if (state_.backend_cpu) ggml_backend_cpu_set_abort_callback(state_.backend_cpu, abort, data);
++        if (state_.backend_cpu) ggml_backend_cpu_set_threadpool(state_.backend_cpu, pool);
++    }
+     
+     bool encode(const float * mel_data, int n_mel, int n_frames, 
+                 std::vector<float> & output);
+--- a/src/qwen3_asr.cpp
++++ b/src/qwen3_asr.cpp
+@@ -11,6 +11,8 @@
+ #include <fstream>
+ #include <ggml-impl.h>
+ 
++extern "C" void hex_hint_workers(ggml_threadpool_t pool, int count);
++
+ namespace qwen3_asr {
+ 
+ static int64_t get_time_ms() {
+@@ -86,6 +88,20 @@
+     transcribe_result result;
+     int64_t t_total_start = get_time_ms();
+ 
++    if (params.n_threads != pool_threads_) {
++        auto settings = ggml_threadpool_params_default(params.n_threads);
++        auto next = ggml_threadpool_new(&settings);
++        hex_hint_workers(nullptr, 0);
++        auto abort = [](void *data) {
++            auto *self = static_cast<Qwen3ASR *>(data);
++            return self->cancelled && self->cancelled();
++        };
++        encoder_.set_pool(next, abort, this);
++        decoder_.set_pool(next, abort, this);
++        pool_.reset(next);
++        pool_threads_ = next ? params.n_threads : 0;
++    }
++    hex_hint_workers(pool_.get(), params.n_threads);
+     encoder_.set_n_threads(params.n_threads);
+     decoder_.set_n_threads(params.n_threads);
+     
+@@ -126,6 +142,7 @@
+                 else {
+                     w.mel.clear();
+                     w.features.clear();
++                    encoder_.conv_base = start / 100;
+                     if (!encoder_.encode(part.data(), mel.n_mel, len, w.features)) {
+                         result.error_msg = encoder_.get_error();
+                         return result;
+@@ -164,6 +181,7 @@
+     }
+     result.t_decode_ms = get_time_ms() - t_decode_start;
+     
++    draft_ = output_tokens;
+     result.tokens = output_tokens;
+     const size_t text_start = params.language=="English"?0:std::min<size_t>(output_tokens.size(), 2);  // remove language prefix tokens
+     std::vector text_tokens(output_tokens.begin() + text_start, output_tokens.end());
+@@ -279,14 +297,17 @@
+         // Reuse only identical embeddings under the same prompt. Generated text follows all audio.
+         int skip = 0;
+         int dim = cfg.hidden_size;
+-        if (cache && audio_start_pos > 0 && prefix_.size() == size_t(audio_start_pos) &&
+-            std::equal(prefix_.begin(), prefix_.end(), input_tokens.begin())) {
++        const bool same_prompt = cache && audio_start_pos > 0 &&
++            prefix_.size() == size_t(audio_start_pos) &&
++            std::equal(prefix_.begin(), prefix_.end(), input_tokens.begin());
++        if (same_prompt) {
+             while (skip + 1 < n_audio_frames && size_t((skip + 1) * dim) <= prior_audio_.size() &&
+                    !memcmp(audio_features.data() + skip * dim, prior_audio_.data() + skip * dim,
+                            dim * sizeof(float)))
+                 ++skip;
+         }
+-        int past = skip ? audio_start_pos + skip : 0;
++        int past = same_prompt ? audio_start_pos + skip : 0;
++        if (!same_prompt) draft_.clear();
+         prefix_.clear();
+         auto begin = get_time_ms();
+         if (!decoder_.forward_with_audio(input_tokens.data() + past, input_tokens.size() - past,
+@@ -315,6 +336,28 @@
+     }
+     
+     int32_t n_past = n_input;
++    // The prior partial is only a proposal. Recheck against the new audio,
++    // discarding every unverified KV row after the first changed token.
++    size_t accepted = 0;
++    constexpr int batch = 12;
++    while (next_token != cfg.eos_token_id && accepted < draft_.size() &&
++           next_token == draft_[accepted] && (int)output_tokens.size() < params.max_tokens) {
++        if (cancelled && cancelled()) return false;
++        int count = std::min({batch, int(draft_.size() - accepted),
++                              params.max_tokens - int(output_tokens.size())});
++        if (count < 2) break;
++        if (!decoder_.forward(draft_.data() + accepted, count, n_past, logits) ||
++            logits.size() != size_t(count) * vocab_size) return false;
++        for (int i = 0; i < count; ++i) {
++            next_token = sample_greedy(logits.data() + size_t(i) * vocab_size, vocab_size);
++            output_tokens.push_back(next_token);
++            ++accepted;
++            ++n_past;
++            if (next_token == cfg.eos_token_id || accepted == draft_.size() ||
++                next_token != draft_[accepted]) break;
++        }
++    }
++    fprintf(stderr, "verified=%zu/%zu\n", accepted, draft_.size());
+     
+     while (next_token != cfg.eos_token_id && 
+            (int32_t)output_tokens.size() < params.max_tokens) {
+--- a/src/text_decoder.cpp
++++ b/src/text_decoder.cpp
+@@ -621,7 +621,7 @@
+     
+     cur = inpL;
+ 
+-    if (n_tokens > 1) {
++    if (n_tokens > 1 && n_audio > 0) {
+         cur = ggml_view_2d(ctx0, cur, hidden_size, 1, cur->nb[1], (n_tokens - 1) * cur->nb[1]);
+     }
+ 
+--- a/src/text_decoder.h
++++ b/src/text_decoder.h
+@@ -1,4 +1,5 @@
+ #pragma once
++#include <ggml-cpu.h>
+ 
+ #include "qwen3asr_win_export.h"
+ 
+@@ -112,6 +113,10 @@
+     // Load model from GGUF file
+     bool load_model(const std::string & model_path);
+     void set_n_threads(int n_threads);
++    void set_pool(ggml_threadpool_t pool, ggml_abort_callback abort, void *data) {
++        if (state_.backend_cpu) ggml_backend_cpu_set_abort_callback(state_.backend_cpu, abort, data);
++        if (state_.backend_cpu) ggml_backend_cpu_set_threadpool(state_.backend_cpu, pool);
++    }
+     
+     // Initialize KV cache for given context length
+     bool init_kv_cache(int32_t n_ctx);

@@ -141,12 +141,27 @@ internal class MicCapture(
     /** Speech began in a recording started with a [SpeechEnd] (Labs › Dictation › Speech recognizer for apps). */
     private val speaking: () -> Unit = {},
 ) {
-    var preview: ((String) -> Unit)? = null
+    var preview: ((Long, Int, String) -> Unit)? = null
+    var discardPreview: ((Long) -> Unit)? = null
     private val pendingPreview = java.util.concurrent.atomic.AtomicBoolean()
     private class Ticket(val options: SpeechOptions, val field: Int, val end: SpeechEnd?, val audio: Context?) {
         val job = jobs.incrementAndGet()
+        var session: QwenSession? = null
+        var prose: QwenProse? = null
+        fun format(raw: String, fallback: SpeechOptions = options, useProse: Boolean = true): String {
+            val qwen = session
+            if (useProse && qwen != null) prose?.let { return it.format(raw, qwen.forcedCuts, qwen.trace) }
+            return SpokenText.format(raw, fallback)
+        }
+        var fastLive = false
+        val profile = DecodeProfile()
+        var log: RecordingLog? = null
+        var request = ""
+        var finalRequest = ""
+        var first = 0
         @Volatile var finish = false
         @Volatile var cancelled = false
+        @Volatile var alternate = false
         /** The keyboard's field went away: its notes aren't shown in the next one. */
         var left = false
         var done = false
@@ -160,7 +175,7 @@ internal class MicCapture(
         @Volatile var tickAt = 0L
         var preparedAt = 0L
         var prepareLoaded = false
-        var stoppedAt = 0L
+        @Volatile var stoppedAt = 0L
         var recorded = 0
         var kept = 0
         var spent: SpeechModel.Spent? = null
@@ -176,6 +191,17 @@ internal class MicCapture(
         var stopSoundAt = 0L
         var failed = false
     }
+    private var delivering: Ticket? = null
+    fun editorEvent(message: String) { (delivering ?: active)?.log?.event(message) }
+
+    private fun cancelled(ticket: Ticket) {
+        ticket.cancelled = true
+        ticket.log?.let { log ->
+            log.event("cancel")
+            recorder.execute { transcriber.execute { log.event("cancelled", finish = true) } }
+        }
+    }
+
     private val main = Handler(Looper.getMainLooper())
     private val recorder = Executors.newSingleThreadExecutor { Thread(it, "Hex dictation") }
     private val transcriber = Executors.newSingleThreadExecutor { Thread(it, "Hex transcription") }
@@ -190,27 +216,65 @@ internal class MicCapture(
     /** Whether a new dictation can start: nothing holds the microphone. */
     val canStart get() = active == null
 
+    val activePrompt: PromptInspector.Pass?
+        get() = if (phase == SpeechPhase.Listening && ly.anoma.hex.BuildConfig.HOLIDAY)
+            active?.let { QwenSpeech.inspector.promptFor(it.job) } else null
+
     /** [field]: the keyboard's number for the field it is spoken in, handed back with the text. [end]: the recording
      * also stops by itself once the speech ends (null: only ✓ or the 1-minute stop end it). [audio]: the context the
      * microphone is opened with, so Android counts it for the app that asked (null: Hex's own). */
     fun start(options: SpeechOptions, field: Int = 0, end: SpeechEnd? = null, audio: Context? = null) {
         if (active != null) return
-        val ticket = Ticket(options, field, end, audio)
+        val fastOptions = options.copy(fastEnglish = true)
+        val fast = ly.anoma.hex.BuildConfig.HOLIDAY && place == DictationPlace.Keyboard &&
+            engineFor(fastOptions) == Engine.English && options.languages.size == 1 &&
+            FastLive.enabled(context) && FastLive.bundled(context)
+        val ticket = Ticket(if (fast) fastOptions else options, field, end, audio)
+        ticket.fastLive = fast
+        ticket.session = if (fast) QwenSession(fast = true) { pcm, partial ->
+            if (ticket.cancelled) null else recognizer.decode(pcm, pcm.size, ticket.options,
+                if (partial) -ticket.job else ticket.job).text
+        } else QwenSpeech.session(context, options, place, ticket.job, ticket.profile,
+            { ticket.finish || ticket.stoppedAt != 0L }) { ticket.cancelled }
+        ticket.log = DebugRecordings.start(context, place)
+        if (ticket.session != null && !fast && QwenProse.enabled(options)) {
+            ticket.prose = QwenProse(options)
+            DesktopTagger.warm(context, ticket.log)
+        }
+        ticket.log?.let { log ->
+            log.event("job=${ticket.job} source=$place engine=${if (fast) "fast" else if (ticket.session != null) "qwen" else engineFor(ticket.options)}")
+            val trace: (String) -> Unit = {
+                log.event("${it.substringBefore(' ')} request=${ticket.request} ${it.substringAfter(' ')}")
+            }
+            ticket.session?.trace = trace
+            ticket.profile.trace = trace
+            ticket.profile.nativeTiming = { start, end ->
+                log.at(start, "native_start request=${ticket.request}")
+                log.at(end, "native_end request=${ticket.request}")
+            }
+        }
         DictationSounds.prepare(context)?.let { ticket.sounds = true; ticket.guardMs = it; ticket.startPending = true }
         active = ticket
         publish(SpeechPhase.Opening)
         // The model loads while the person speaks, not after they let go.
         transcriber.execute {
             try {
-                if (!ticket.cancelled) { ticket.prepareLoaded = recognizer.prepare(ticket.options); ticket.preparedAt = System.nanoTime() }
-            } catch (_: Throwable) {}
+                if (!ticket.cancelled) {
+                    if (fast) FastLive.prepare(context)
+                    ticket.prepareLoaded = if (!fast && ticket.session != null) QwenSpeech.warm(context)
+                        else recognizer.prepare(ticket.options)
+                    ticket.preparedAt = System.nanoTime()
+                    ticket.log?.event("prepared loaded=${ticket.prepareLoaded}")
+                }
+            } catch (e: Throwable) { ticket.log?.event("prepare_error type=${e.javaClass.simpleName}") }
         }
         recorder.execute {
             try {
                 record(ticket)
             } catch (_: SecurityException) {
                 complete(ticket, "Allow the microphone in Hex", failed = true)
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                ticket.log?.event("error type=${e.javaClass.simpleName}")
                 complete(ticket, "Microphone unavailable. Try again.", failed = true)
             }
         }
@@ -222,7 +286,37 @@ internal class MicCapture(
         val ticket = active ?: return
         if (ticket.tickAt == 0L) ticket.tickAt = System.nanoTime()
         ticket.finish = true
+        ticket.log?.at(ticket.tickAt, "stop_requested")
+        // Negative jobs are disposable previews. Let sealed segments finish.
+        if (ticket.fastLive) recognizer.abort(-ticket.job) else if (ticket.session != null) QwenSpeech.abort(-ticket.job)
         publish(SpeechPhase.Transcribing)
+    }
+
+    /** Enter sends the editor's current text. Retire every pending result for
+     * that field, including a ✓ that is still decoding. Do not erase a preview
+     * or cancel a kept dictation belonging to a different editor. Main thread. */
+    fun sendVisible(field: Int): Boolean {
+        if (active == null && queue.isEmpty()) return false
+        fun matches(ticket: Ticket) = ticket.field == field && !ticket.left
+        val sending = active?.takeIf(::matches)
+        val pending = queue.filter(::matches)
+        if (sending == null && pending.isEmpty()) return false
+        if (sending != null) active = null
+        queue.removeAll(pending)
+        for (ticket in listOfNotNull(sending) + pending) {
+            ticket.log?.event("send_visible")
+            cancelled(ticket)
+            if (ticket.session != null && !ticket.fastLive) {
+                if (ticket === sending || ticket === decoding) QwenSpeech.abort(ticket.job)
+                QwenSpeech.end(ticket.job)
+            }
+            // Loading Whisper just to abort an unrelated Qwen decode would
+            // block the key event. The alternate recognizer has its own job.
+            if (decoding === ticket && (ticket.session == null || ticket.fastLive || ticket.alternate))
+                recognizer.abort(ticket.job)
+        }
+        publish(current())
+        return true
     }
 
     /** The ✕: discards the dictation recording now, else the ones still transcribing. Earlier
@@ -232,7 +326,12 @@ internal class MicCapture(
         if (ticket != null) {
             // Like the stop sound, only once the start sound has played.
             if (ticket.sounds && ticket.startSounded) DictationSounds.play(SoundCue.Cancel)
-            ticket.cancelled = true
+            cancelled(ticket)
+            discardPreview?.invoke(ticket.job)
+            if (ticket.session != null && !ticket.fastLive) {
+                QwenSpeech.abort(ticket.job)
+                QwenSpeech.end(ticket.job)
+            }
             active = null
             publish(current())
         } else cancel(sound = true)
@@ -252,15 +351,26 @@ internal class MicCapture(
         // A recording counts once its start sound played, like the stop sound; a transcribing one already sounded both.
         val discarded = active?.takeIf { it.startSounded } ?: queue.firstOrNull()
         if (sound && discarded?.sounds == true) DictationSounds.play(SoundCue.Cancel)
-        active?.cancelled = true
+        active?.let {
+            discardPreview?.invoke(it.job)
+            cancelled(it)
+            if (it.session != null && !it.fastLive) {
+                QwenSpeech.abort(it.job)
+                QwenSpeech.end(it.job)
+            }
+        }
         active = null
-        queue.forEach { it.cancelled = true }
+        queue.forEach {
+            discardPreview?.invoke(it.job)
+            cancelled(it)
+            if (it.session != null && !it.fastLive) QwenSpeech.end(it.job)
+        }
         queue.clear()
-        decoding?.takeIf { it.cancelled }?.let { recognizer.abort(it.job) }
+        decoding?.takeIf { it.cancelled }?.let { recognizer.abort(it.job); if (it.session != null) QwenSpeech.abort(it.job) }
         publish(SpeechPhase.Idle)
     }
 
-    fun close() { cancel(); recorder.shutdownNow(); transcriber.shutdownNow() }
+    fun close() { cancel(); recorder.execute { transcriber.shutdown() }; recorder.shutdown() }
 
     private fun current() = when {
         active != null -> phase.takeIf { it == SpeechPhase.Opening || it == SpeechPhase.Listening } ?: SpeechPhase.Listening
@@ -278,14 +388,25 @@ internal class MicCapture(
                          written: SpeechOptions? = null, failed: Boolean = false) = main.post {
         if (active === ticket) active = null
         if (ticket.cancelled) { publish(current()); return@post }
+        if (ticket.session != null && !ticket.fastLive) QwenSpeech.end(ticket.job)
         ticket.done = true; ticket.note = note; ticket.text = text; ticket.heard = heard; ticket.written = written
         ticket.failed = failed
         if (ticket !in queue) queue.addLast(ticket)
         var shown: String? = null
         while (queue.firstOrNull()?.done == true) {
             val next = queue.removeFirst()
+            if (next.text == null) discardPreview?.invoke(next.job)
             if (!next.left) shown = next.note ?: shown
-            next.text?.let { insert(it, next.heard ?: it, next.written ?: next.options, next.field) }
+            delivering = next
+            try {
+                next.text?.let {
+                    next.log?.event("final_offer request=${next.finalRequest} text=$it")
+                    insert(it, next.heard ?: it, next.written ?: next.options, next.field)
+                }
+            } finally {
+                delivering = null
+                next.log?.event("complete failed=${next.failed} left=${next.left} note=${next.note}", finish = true)
+            }
             sound(next)
             next.spent?.let {
                 val times = durations(next, it, if (next.text != null) System.nanoTime() else 0L)
@@ -332,30 +453,69 @@ internal class MicCapture(
         if (active === ticket) active = null
         if (ticket.cancelled) { publish(current()); return@post }
         queue.addLast(ticket)
+        ticket.finalRequest = "f$count"
+        ticket.log?.event("queued request=f$count end=${ticket.first + ticket.kept}")
         publish(current())
         transcriber.execute {
             // Set before the check: cancel() either sees it and stops the decode, or this sees the ticket cancelled.
             decoding = ticket
             try {
                 if (ticket.cancelled) return@execute
-                val heard = recognizer.decode(pcm, count, ticket.options, ticket.job)
+                ticket.request = "f$count"
+                ticket.log?.event("dequeued request=f$count")
+                val local = ticket.session?.update(pcm, final = true)
+                if (ticket.cancelled) return@execute
+                val silent = ticket.session?.confirmedSilence == true
+                val heard = if (silent) Heard("")
+                    else if (!local.isNullOrBlank()) Heard(local)
+                    else {
+                        ticket.alternate = true
+                        try {
+                            if (ticket.cancelled) return@execute
+                            ticket.log?.event("infer_start request=f$count pass=alternate kind=alternate first=${ticket.first} end=${ticket.first + ticket.kept} padded_count=$count")
+                            recognizer.decode(pcm, count, ticket.options, ticket.job).also {
+                                ticket.log?.event("infer_end request=f$count pass=alternate text=${it.text}")
+                            }
+                        } finally { ticket.alternate = false }
+                    }
+                ticket.log?.event("result request=f$count text=${heard.text}")
                 ticket.spent = recognizer.spent(ticket.job)
                 if (ticket.cancelled) return@execute
+                if (place == DictationPlace.Keyboard && ticket.session != null && !ticket.fastLive) {
+                    val stop = ticket.tickAt.takeIf { it > 0 } ?: ticket.stoppedAt
+                    val lag = if (stop > 0) System.nanoTime() - stop else -1L
+                    val report = ticket.profile.report(count, lag, !silent && local.isNullOrBlank())
+                    ticket.log?.event(report)
+                    Holiday.prefs(context).edit().putString("keyboardQwenProfile", report).apply()
+                }
                 // Labs › Automatic listens for the language: formatted and inserted in the language it was written in.
                 val options = heard.spoken?.let(ticket.options::writtenIn) ?: ticket.options
-                when (val text = heard.text?.let { SpokenText.format(it, options) }) {
+                val editable = ticket.session == null && ly.anoma.hex.BuildConfig.HOLIDAY &&
+                    (place == DictationPlace.Keyboard || place == DictationPlace.Home)
+                val conservative = editable && Conservative.eligible(options) &&
+                    Holiday.prefs(context).getBoolean("conservative", false)
+                // Start before SpokenCleanup removes false starts or corrections. Keep explicit user substitutions.
+                val formatOptions = if (conservative || ticket.fastLive) options.copy(clean = false) else options
+                val prose = ticket.prose.takeUnless { local.isNullOrBlank() }
+                when (val text = heard.text?.let { ticket.format(it, formatOptions, prose != null) }) {
                     null -> complete(ticket, "Couldn’t transcribe. Try again.", failed = true)
                     "" -> complete(ticket, "No speech heard")
                     else -> {
-                        val edited = if (!ticket.cancelled && (place == DictationPlace.Keyboard || place == DictationPlace.Home))
-                            Holiday.apply(context, text, options) else text
+                        val edited = when {
+                            ticket.cancelled || !editable -> text
+                            conservative -> Conservative.edit(text)
+                            else -> Holiday.apply(context, text, options)
+                        }
+                        val original = if (prose != null)
+                            SpokenText.format(heard.text, options.copy(clean = false)) else text
                         complete(ticket, dictationNote(note, heard.note), edited, heard.text,
-                            if (edited == text) options else options.copy(beforeEdit = text))
+                            if (edited == original) options else options.copy(beforeEdit = original))
                     }
                 }
             } catch (_: UnsatisfiedLinkError) {
                 complete(ticket, "Speech model unavailable", failed = true)
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                ticket.log?.event("error type=${e.javaClass.simpleName}")
                 complete(ticket, "Couldn’t transcribe. Try again.", failed = true)
             } finally {
                 decoding = null
@@ -365,7 +525,7 @@ internal class MicCapture(
 
     // Transient exclusive audio focus pauses/ducks media while listening, VOICE_RECOGNITION selects Android's
     // speech input path, and API 31 setCommunicationDevice routes connected Bluetooth HFP/BLE headsets.
-    // Capture dies before inference starts. No audio or transcript is written to storage.
+    // Test builds queue the finished buffer for writing. Neither consumer mutates it after capture.
     @SuppressLint("MissingPermission")
     private fun record(ticket: Ticket) {
         if (ticket.cancelled) return
@@ -373,7 +533,7 @@ internal class MicCapture(
         val block = rate / 25
         val minBuffer = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
         check(minBuffer > 0)
-        val longForm = ly.anoma.hex.BuildConfig.DEBUG && (place == DictationPlace.Keyboard || place == DictationPlace.Home)
+        val longForm = ly.anoma.hex.BuildConfig.HOLIDAY && (place == DictationPlace.Keyboard || place == DictationPlace.Home)
         val pcm = ShortArray(rate * if (longForm) 180 else 60)
         val audioManager = context.getSystemService(AudioManager::class.java)
         val focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
@@ -397,7 +557,12 @@ internal class MicCapture(
         val edges = SpeechEdges(rate)
         var lastUpdate = 0L
         val live = place == DictationPlace.Keyboard && Holiday.prefs(context).getBoolean("preview", false)
-        var nextPreview = rate * 2
+        val fast = ticket.options.fastEnglish && ticket.options.spoken == DictationLanguage.English &&
+            !ticket.options.translate && ticket.options.languages.size == 1
+        val previewStep = if (ticket.fastLive) rate / 2 else if (ticket.session != null) rate else if (fast) rate / 2 else rate * 2
+        val previewWindow = rate * if (fast) 4 else 8
+        // Include a little right context beyond the 1.25-second preview gate.
+        var nextPreview = if (ticket.session != null && !ticket.fastLive) rate * 13 / 10 else previewStep
         var recordingStarted = 0L
         val silence = Silenced(rate)
         var silenced = false
@@ -422,6 +587,7 @@ internal class MicCapture(
                     }
                 }
                 record.startRecording()
+                ticket.log?.event("capture_start block=$block live=$live bluetooth=$routedBt")
                 recordingStarted = SystemClock.uptimeMillis()
                 check(record.recordingState == AudioRecord.RECORDSTATE_RECORDING)
                 main.post {
@@ -438,6 +604,7 @@ internal class MicCapture(
             var emptyReads = 0
             while (!ticket.finish && !ticket.cancelled && !silenced && count < pcm.size) {
                 val n = record.read(pcm, count, minOf(block, pcm.size - count), AudioRecord.READ_BLOCKING)
+                ticket.log?.event("read first=$count end=${count + maxOf(n, 0)} n=$n")
                 if (n == 0) {
                     if (++emptyReads <= 10) continue
                     if (count > 0) break
@@ -460,22 +627,39 @@ internal class MicCapture(
                 edges.block(count, n, rms > .004)
                 count += n
                 // One bounded window in flight, on the same decoder queue. Never commit partial text.
-                if (live && count >= nextPreview && voiced > rate / 4 && !ticket.finish &&
+                if ((ticket.session != null || (live && count <= previewWindow)) && count >= nextPreview && voiced > rate / 4 && !ticket.finish &&
                     pendingPreview.compareAndSet(false, true)) {
-                    nextPreview = count + rate * 2
-                    val chunk = pcm.copyOfRange(maxOf(0, count - rate * 8), count)
+                    val request = "p$count"
+                    nextPreview = count + previewStep
+                    val chunk = if (ticket.session != null) pcm.copyOf(count) else pcm.copyOfRange(maxOf(0, count - previewWindow), count)
+                    ticket.log?.event("queued request=$request end=$count")
                     try {
                         transcriber.execute {
                             try {
                                 if (!ticket.cancelled && !ticket.finish) {
-                                    val partial = recognizer.decode(chunk, chunk.size, ticket.options, jobs.incrementAndGet()).text
-                                    if (!partial.isNullOrBlank()) main.post {
+                                    ticket.request = request
+                                    ticket.log?.event("dequeued request=$request")
+                                    val partial = if (ticket.session != null) ticket.session?.update(chunk, final = false)
+                                        else {
+                                            ticket.log?.event("infer_start request=$request pass=window kind=preview first=0 end=${chunk.size}")
+                                            recognizer.decode(chunk, chunk.size, ticket.options, jobs.incrementAndGet()).text.also {
+                                                ticket.log?.event("infer_end request=$request pass=window text=$it")
+                                            }
+                                        }
+                                    ticket.log?.event("result request=$request text=$partial")
+                                    val display = if (live && ticket.session != null && !ticket.fastLive && partial != null) {
+                                        ticket.format(partial)
+                                    } else partial
+                                    if (live && !display.isNullOrBlank()) main.post {
                                         if (active === ticket && !ticket.cancelled && !ticket.finish && !ticket.left &&
-                                            phase == SpeechPhase.Listening) preview?.invoke(partial.takeLast(120))
+                                            queue.isEmpty() && phase == SpeechPhase.Listening) {
+                                            ticket.log?.event("preview_offer request=$request")
+                                            preview?.invoke(ticket.job, ticket.field, display)
+                                        } else ticket.log?.event("preview_skipped request=$request")
                                     }
-                                }
-                            } catch (_: Exception) { /* Final decode still owns the result. */ }
-                            catch (_: UnsatisfiedLinkError) { /* Final decode reports unavailable models. */ }
+                                } else ticket.log?.event("skipped request=$request")
+                            } catch (e: Exception) { ticket.log?.event("preview_error request=$request type=${e.javaClass.simpleName}") }
+                            catch (_: UnsatisfiedLinkError) { ticket.log?.event("preview_unavailable request=$request") }
                             finally { pendingPreview.set(false) }
                         }
                     } catch (_: java.util.concurrent.RejectedExecutionException) { pendingPreview.set(false) }
@@ -487,7 +671,7 @@ internal class MicCapture(
                         main.post { if (active === ticket && !ticket.cancelled) speaking() }
                     }
                     // The speech ended: stopped as with ✓, which Diagnostics' last dictation counts it as.
-                    if (end.reached(edges, count)) { if (ticket.tickAt == 0L) ticket.tickAt = System.nanoTime(); break }
+                    if (end.reached(edges, count)) { if (ticket.tickAt == 0L) ticket.tickAt = System.nanoTime(); ticket.log?.at(ticket.tickAt, "auto_stop"); break }
                 }
                 val now = SystemClock.elapsedRealtime()
                 if (now - lastUpdate >= 75) {
@@ -502,6 +686,8 @@ internal class MicCapture(
                 try { record.release() } finally {
                     if (routedBt) runCatching { audioManager?.clearCommunicationDevice() }
                     if (hasFocus) runCatching { audioManager?.abandonAudioFocusRequest(focusRequest) }
+                    ticket.log?.event("capture_end end=$count silenced=$silenced")
+                    ticket.log?.audio(pcm, count)
                 }
             }
         }
@@ -526,7 +712,13 @@ internal class MicCapture(
             return
         }
         // Whisper hears the speech and its margins, at least 1.1 s (zeros after it, as before).
+        if (ticket.session != null) {
+            ticket.kept = count
+            transcribe(ticket, pcm.copyOf(count), count, if (count < pcm.size) null else "Stopped at 3 minutes")
+            return
+        }
         val kept = span.last + 1 - span.first
+        ticket.first = span.first
         ticket.kept = kept
         val padded = maxOf(kept, rate + rate / 10)
         val trimmed = ShortArray(padded)
