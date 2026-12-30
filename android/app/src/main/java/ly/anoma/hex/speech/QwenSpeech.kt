@@ -40,7 +40,7 @@ internal object QwenSpeech {
         val path = model(context).absolutePath.toByteArray()
         val count = PromptTokenCount(QwenNative::countTokens)
         val vocabulary = options.recognitionHints.filter { it.length in 2..64 && '<' !in it && '\n' !in it }
-            .distinct().take(24).joinToString(", ")
+            .distinct().take(if (options.dictationContext?.terminal == true) 100 else 24).joinToString(", ")
         val hints = QwenHints(vocabulary, options.dictationContext, count) { profile.trace?.invoke(it) }
         val inspect = place == DictationPlace.Keyboard
         if (inspect) {

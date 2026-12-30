@@ -25,9 +25,16 @@ Never return private excerpts to an arbitrary caller.
 3. Return result code 1 with ranked string array lists `terms` and `phrases`. Put the most useful spellings first. Send small plain excerpts only. Avoid credentials, links, code and message identifiers.
 4. Hex accepts the first reply before decoding and ignores later replies. A missing reply costs no recording time. Each recording has a new receiver and an independent selection.
 
-Hex considers up to 24 terms and three phrases from a dynamic reply. Rank
-project or room spellings before generic words. The prompt gives early slots
-to the top editor term, personal vocabulary and mixed letter/digit identifiers.
+Hex accepts up to 100 terms from Chuchu or 24 from Matrix and up to
+three phrases. Chuchu filters tool and interface blocks. Hex uses the
+recent replies to rank matching project spellings and technical identifiers.
+The Codex prompt contains terms only. It prioritizes those mentions,
+personal vocabulary, the first six project entries and two device identifiers.
+**Dictation → Use full Chuchu glossary** allows up to 100 ranked entries
+in the prompt. It is off by default because the first preview must process
+the entire list. Hex checks the assembled text against the loaded model’s
+512-token guard and falls back to fitting whole terms when necessary.
+
 The full filtered list remains available to Polished cleanup for resolving
 spoken model names even if they do not fit the speech prompt. For example,
 “X seventeen U” can match a supplied `X17U`. There is one narrower heuristic
@@ -35,7 +42,15 @@ for “my X seventy U” in device-related phrases. It requires `X17U` in the
 current dictionary, gives a supplied `X70U` priority and leaves explicit
 digits alone. Use Verbatim for literal transcription.
 
-The keyboard sends terms first and adds whole words from the excerpts as space allows. It measures candidates with the loaded model's ordinary token vocabulary. The Qwen live target is 25 tokens, with ten reserved when excerpts are available. This is a latency tradeoff in the keyboard. Existing vocabulary without editor context has a 90-token budget. A short, unfinished spoken clause can still supply a continuation after sealing a segment. The native replay guard of 512 tokens is separate from both limits. Unchanged prefixes can reuse the decoder cache.
+For Matrix, the keyboard reserves ten of 25 live tokens for room excerpts
+when available. Existing vocabulary without editor context has a 90-token
+target. A short unfinished spoken clause can supply a continuation after
+a segment ends if it fits the original 90-token allowance. Hex leaves longer
+prompts unchanged so Qwen can reuse the cached prefix.
+
+English Polished recognizes the Vulkan spelling in graphics discussions.
+Explicit preferences, quoted text, paths and other common meanings of Vulcan
+have separate regression tests.
 
 The local cleanup tagger gets spellings only. Hints do not create global replacements. In a responding Chuchu Codex pane, the keyboard includes the host name after the highest-ranked term. English Polished also resolves split pronunciations of Chuchu in app-specific phrases and speech recognition discussions. This heuristic runs after user replacements, skips literal text, and leaves standalone numbers alone. The cleanup trace reports whether a repair occurred. When **Save test recordings and logs** is on, the TXT in Downloads also records the exact hints on every decode, including retries. This can include names and private room excerpts. The context event records counts and whether a reply arrived before decoding.
 

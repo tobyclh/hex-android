@@ -66,6 +66,12 @@ internal fun HolidaySettings() {
         prefs.edit().putBoolean("qwenAsr", it).apply()
     }
     if (asrPresent) {
+        var fullProject by remember { mutableStateOf(prefs.getBoolean("fullProject", false)) }
+        Toggle("Use full Chuchu glossary", "Include up to 100 terms. The first preview may take longer. With this off, Hex favors names in recent replies, project priorities and device names.",
+            fullProject, noteLines = 5) {
+            fullProject = it
+            prefs.edit().putBoolean("fullProject", it).apply()
+        }
         PromptDetails()
         var report by remember { mutableStateOf(prefs.getString("keyboardQwenProfile", null)) }
         DisposableEffect(prefs) {

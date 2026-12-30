@@ -23,6 +23,32 @@ class EditorContextTest {
     private val key = "ly.anoma.hex.DICTATION_CONTEXT"
     private val handler = Handler(Looper.getMainLooper())
 
+    @Test fun fullProjectIsPerRecordingAndDoesNotExpandMatrixContext() {
+        val editor = EditorInfo().apply {
+            packageName = "com.jossephus.chuchu.kit"
+            extras = Bundle().apply { putBoolean(key, true) }
+        }
+        val connection = object : InputConnectionWrapper(null, true) {
+            override fun performPrivateCommand(action: String?, data: Bundle?): Boolean {
+                val reply = data!!.getParcelable("reply", ResultReceiver::class.java)!!
+                reply.send(1, Bundle().apply {
+                    putStringArrayList("terms", ArrayList((1..110).map { "Module$it" }))
+                })
+                return true
+            }
+        }
+        val full = requestContext(editor, connection, handler, fullProject = true)!!
+        val focused = requestContext(editor, connection, handler)!!
+        editor.packageName = "chat.schildi.revenge"
+        val room = requestContext(editor, connection, handler, fullProject = true)!!
+        shadowOf(Looper.getMainLooper()).idle()
+        fun prompt(box: ly.anoma.hex.speech.DictationContext) =
+            ly.anoma.hex.speech.QwenHints("", box, { 1 }).bytes.decodeToString().split(", ")
+        assertEquals(100, prompt(full).size)
+        assertFalse("Module99" in prompt(focused))
+        assertEquals(24, prompt(room).size)
+    }
+
     @Test fun optInAndParcelRoundTripForEachRecording() {
         val editor = EditorInfo().apply { packageName = "chat.schildi.revenge" }
         var requests = 0

@@ -619,7 +619,7 @@ class HexKeyboard : InputMethodService() {
     }
     /** The next dictation's options. With Labs › Dictation › Words in the field on, the names and terms around the
      * cursor and in the selection join its hints, read once now and dropped with the dictation: never in a password,
-     * email or number field, a terminal's, or one that asks not to be learned from. Nothing read is kept or logged. */
+     * email or number field, a terminal's, or one that asks not to be learned from. Opt-in recording logs include the hints sent to Qwen. */
     private fun dictationOptions(): SpeechOptions {
         val base = preferences.options(nextEnglish)
         val editor = currentInputEditorInfo ?: return base
@@ -627,7 +627,8 @@ class HexKeyboard : InputMethodService() {
         if (kind.secure || !kind.learns) return base
         val context = if (BuildConfig.HOLIDAY && !base.translate && base.spoken == DictationLanguage.English &&
             base.languages.size == 1 && (kind.words || kind.keyEvents) && !kind.exact && ly.anoma.hex.speech.QwenSpeech.enabled(this))
-            requestContext(editor, currentInputConnection, main) else null
+            requestContext(editor, currentInputConnection, main,
+                ly.anoma.hex.speech.Holiday.prefs(this).getBoolean("fullProject", false)) else null
         val options = base.copy(dictationContext = context)
         val supplied = runCatching {
             editor.extras?.getStringArrayList("ly.anoma.hex.DICTATION_TERMS")?.take(32)

@@ -257,9 +257,14 @@ internal class QwenHints @JvmOverloads constructor(
     // Called inside QwenSpeech.using after load. Use the exact tokenizer of the loaded GGUF.
     private fun pack(): ByteArray {
         val snapshot = context?.freeze()
-        val phrases = snapshot?.phrases.orEmpty()
-        val contextual = !snapshot?.terms.isNullOrEmpty() || phrases.isNotEmpty()
-        val limit = if (contextual) 25 else 90
+        val terminal = context?.terminal == true
+        val phrases = if (terminal) emptyList() else snapshot?.phrases.orEmpty()
+        val contextual = !snapshot?.terms.isNullOrEmpty() || !snapshot?.phrases.isNullOrEmpty()
+        val limit = when {
+            terminal && contextual -> 512
+            contextual -> 25
+            else -> 90
+        }
         var prompt = ""
         fun append(value: String, budget: Int): Boolean {
             val next = if (prompt.isEmpty()) value else "$prompt, $value"
@@ -271,14 +276,20 @@ internal class QwenHints @JvmOverloads constructor(
         }
         // A long editor list used to crowd out every user spelling. Keep the
         // top app hint, make room for personal terms, and surface model IDs.
-        val supplied = snapshot?.terms.orEmpty()
+        val supplied = if (terminal && snapshot != null) context.terminalTerms(snapshot)
+            else snapshot?.terms.orEmpty()
         val personal = vocabulary.split(", ").filter { it.isNotBlank() }
-        val ids = supplied.filter { it.any(Char::isDigit) && it.any(Char::isUpperCase) }
+        val ids = if (terminal) emptyList() else supplied.filter { it.any(Char::isDigit) && it.any(Char::isUpperCase) }
         val terms = (supplied.take(1) + personal.take(2) + ids.take(2) + supplied + personal)
             .distinctBy { it.lowercase() }
         val reserved = if (phrases.isEmpty()) limit else 15
+        // Tokenize the whole project once when it fits. Never silently
+        // discard the prompt if the native tokenizer rejects an oversize list.
+        val candidates = if (terminal) terms.take(100) else terms
         var accepted = 0
-        for (term in terms) {
+        if (terminal && candidates.isNotEmpty() && append(candidates.joinToString(", "), limit)) {
+            accepted = candidates.size
+        } else for (term in candidates) {
             if (used >= reserved) break
             if (append(term, reserved)) accepted++
         }
@@ -313,6 +324,8 @@ internal class QwenHints @JvmOverloads constructor(
         if (heard.length < 32 || heard.length * 16000L <= samples * 32L) return false
         val prompt = bytes.decodeToString().filter(Char::isLetterOrDigit).lowercase()
         if (prompt.length < 32) return false
+        // A short clip can recite just one run of terms from a long glossary.
+        if (heard in prompt) return true
         val prefix = prompt.commonPrefixWith(heard).length
         val suffix = prompt.drop(prefix).commonSuffixWith(heard.drop(prefix)).length
         return (prefix + suffix) * 5 >= maxOf(prompt.length, heard.length) * 4
@@ -323,6 +336,8 @@ internal class QwenHints @JvmOverloads constructor(
         val cue = EnglishProse.continuationHint(segment) ?: return 0
         val prefix = original
         val suffix = cue.toByteArray()
+        // Changing even the last term invalidates the entire cached prefix.
+        // Keep a large project glossary stable across phrase boundaries.
         if (used + 2 + suffix.size > 90) return 0
         continued = if (prefix.isEmpty()) suffix else prefix + ", ".toByteArray() + suffix
         return cue.length

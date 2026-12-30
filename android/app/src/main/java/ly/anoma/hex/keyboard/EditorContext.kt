@@ -10,11 +10,13 @@ import ly.anoma.hex.speech.DictationContext
 
 private const val ACTION = "ly.anoma.hex.DICTATION_CONTEXT"
 
-internal fun requestContext(editor: EditorInfo, connection: InputConnection?, handler: Handler): DictationContext? {
+internal fun requestContext(editor: EditorInfo, connection: InputConnection?, handler: Handler,
+                            fullProject: Boolean = false): DictationContext? {
     if (connection == null || editor.packageName !in setOf("com.jossephus.chuchu.kit", "chat.schildi.revenge")) return null
     return runCatching {
         if (editor.extras?.getBoolean(ACTION) != true) return null
-        val mailbox = DictationContext(terminal = editor.packageName == "com.jossephus.chuchu.kit")
+        val mailbox = DictationContext(terminal = editor.packageName == "com.jossephus.chuchu.kit",
+            fullProject = fullProject)
         val receiver = object : ResultReceiver(handler) {
             override fun onReceiveResult(resultCode: Int, resultData: Bundle?) {
                 if (resultCode != 1 || resultData == null) return
