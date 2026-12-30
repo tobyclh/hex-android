@@ -1,20 +1,105 @@
 # Hex Holiday for Android
 
-An experimental Android fork of [Hex](https://github.com/anomalyco/hex).
-It runs English Qwen3-ASR on the device and streams editable text into the
-focused field. The keyboard can use project and conversation vocabulary
-from compatible Chuchu and SchildiChat builds. The waveform displays the
-current hints, which may include parts of a conversation.
+This fork of [Hex](https://github.com/anomalyco/hex) is a working Android
+dictation demo for the OpenCode team. The interaction takes its cue from
+Gboard. Speak into an app, watch the words appear at the cursor, fix a name
+on the keyboard, and keep talking. The draft stays in the app the whole time.
 
-- [Build, install and configure the Android keyboard](android/cleanup/README.md)
-- [Qwen3-ASR model requirements and replay tests](android/cleanup/asr-lab/jni/README.md)
-- [How editor context reaches the keyboard](android/cleanup/editor-context.md)
+Consider an **empty editor**. Say “rebuild Chuchu” in a terminal.
+The text around the cursor tells a recognizer very little about how to spell
+the project. The terminal already knows which project you’re working on.
+This fork lets the app offer that spelling when recording starts.
 
-The optimized test build targets arm64 and installs alongside upstream Hex.
-Qwen weights are separate. Saving audio and transcript logs to Downloads is
-opt-in. Files saved there survive uninstall.
+## What changed on Android
+
+We started with [Hex’s Android keyboard at d6e6913](https://github.com/anomalyco/hex/tree/d6e6913cc10e0189343bc705d3a9858475696831/android).
+The demo builds on the existing keyboard, vocabulary and dictation settings.
+
+| Change | Why it matters |
+| --- | --- |
+| [Editable live text](android/app/src/main/java/ly/anoma/hex/keyboard/LiveDraft.kt) | The keyboard uses Android composing text. Typing commits the visible draft. After a short pause in typing, Hex aligns the revised transcript with the previous one and inserts new speech at the cursor. |
+| [App-provided context](android/cleanup/editor-context.md) | The focused editor can offer ranked spellings and short excerpts for this recording. A project or room can supply its own vocabulary without adding every name to a global dictionary. |
+| [On-device recognition](android/cleanup/asr-lab/jni/README.md) and [desktop Hex cleanup](android/cleanup/tagger/README.md) | Qwen3-ASR 1.7B revises the active segment as you speak. Silero checks for speech during pauses. In English Polished mode, Hex reuses its desktop tagger and adds rules for sentence breaks and spoken corrections. |
+
+**Enter acts on the text you can see.** Plain Enter stops recognition and
+performs the editor’s normal action, which may send the message or insert a
+newline. Words still being decoded are discarded. Use **✓** or the optional
+**left Alt+D** shortcut to finish recognition and include the last words.
+
+## App integrations
+
+Use Android builds from these forks that include the linked changes. Both
+integrations are optional.
+
+- **[Chuchu](https://github.com/tobyclh/chuchu)**, an SSH terminal.
+  Its [terminal input connection](https://github.com/tobyclh/chuchu/blob/35ac3cc07b5131717dec710524cca959b4a52adf/android/app/src/main/java/com/jossephus/chuchu/ui/terminal/TerminalInputView.kt#L308-L346)
+  serves hints from the focused Codex pane. Chuchu selects project names,
+  technical terms and recent visible replies. An optional Herdr dictionary
+  shares spellings across threads in the same project.
+- **[Matrix chat](https://github.com/tobyclh/matrix-client)**, a SchildiChat Revenge fork.
+  Its [Compose adapter](https://github.com/tobyclh/matrix-client/blob/3402693f3cffb4cefea4903acb8d196bd1dad209/composeApp/src/androidMain/kotlin/chat/schildi/revenge/compose/composer/DictationInput.android.kt)
+  draws on names, frequently used words, the message being replied to and
+  recent messages already loaded in the active room or thread.
+
+## Add context to another Android app
+
+For a small glossary, add this to an eligible text editor’s
+`onCreateInputConnection` **after** the editor populates `outAttrs`.
+Any app can use this path. Only include public spellings, since the selected
+keyboard receives the extras whenever the input connection opens.
+
+```kotlin
+outAttrs.extras = (outAttrs.extras ?: android.os.Bundle()).apply {
+    putStringArrayList(
+        "ly.anoma.hex.DICTATION_TERMS",
+        arrayListOf("OpenCode", "Chuchu", "SchildiChat")
+    )
+}
+```
+
+For context that changes while the field stays focused, use the
+[request and reply protocol](android/cleanup/editor-context.md). These keys
+are a Hex convention over Android’s input connection. The editor advertises
+support, Hex requests hints once per recording, and the editor replies with
+ranked terms and phrases. Decoding proceeds even if the app never replies.
+The prototype [limits requests to the two packages above](android/app/src/main/java/ly/anoma/hex/keyboard/EditorContext.kt).
+Adding a third dynamic adapter requires a keyboard change too.
+
+To check an integration, offer a distinctive term, start a recording and
+inspect **Last Qwen prompt**. Change rooms or projects and repeat. A missing
+reply should leave dictation usable. The [context tests](android/app/src/test/java/ly/anoma/hex/speech/DictationContextTest.kt)
+cover late replies, ranking and the prompt budget.
+
+## Try the demo
+
+1. [Build the optimized Holiday APK](android/cleanup/README.md#build) and install it alongside Hex. Select Hex Holiday as the keyboard.
+2. Check the [arm64 requirements and model hash](android/cleanup/asr-lab/jni/README.md). The APK excludes the weights. Import the [mobile Qwen3-ASR GGUF](android/cleanup/asr-lab/README.md#prepare-the-mobile-model) under **Dictation → Qwen3-ASR 1.7B**.
+3. Select English only. Enable **Use Qwen for English** and **Live preview**. Leave translation and **Fast live English** off. For cleanup, choose **Polished** and enable **Clean up what I say**.
+4. Start dictating in an empty Codex prompt or Matrix composer. The waveform shows the microphone, then the active hints. Correct a word while speaking and continue the sentence. Finish with **✓**.
+5. Open **Dictation → Last Qwen prompt → Show**. Compare the hints with a recording in another room or a plain text field. Check the prompt itself because a correct spelling can also come from cleanup.
+
+**Privacy.** Room excerpts may appear on screen while sharing. The prompt
+inspector keeps the last recording’s hints in memory for up to ten minutes.
+[Saving audio, transcripts and timing logs](android/cleanup/README.md#recording-retention)
+to Downloads is opt-in. Those files survive uninstall.
+
+## What still needs work
+
+Long recordings can fall behind on a busy phone. The current Qwen path
+reprocesses the unfinished part of the recording. Corrections near an edit
+can also cause missing or repeated words. The [paced replay](android/cleanup/asr-lab/jni/README.md#reproduce-a-paced-replay)
+and [timing logs](android/cleanup/README.md#recording-retention) help separate
+recognition time from time waiting for the worker.
+
+For upstream adoption, the smallest starting point is the editable draft
+and Enter behavior. They work without either companion app. The main design
+question for richer context is how users should authorize individual editors
+to share excerpts and control their visibility on screen.
 
 ## Upstream Hex
+
+<details>
+<summary>Desktop features, downloads and contributing to upstream Hex</summary>
 
 <a href="https://opencode.ai"><picture><source media="(prefers-color-scheme: dark)" srcset="https://opencode.ai/brand/badges/opencode-built-with-g-dark-20.svg"><img alt="Built with OpenCode" src="https://opencode.ai/brand/badges/opencode-built-with-g-light-20.svg" height="20" /></picture></a>
 
@@ -279,3 +364,5 @@ Diagnoses, redacted logs, or diff snippets are welcome in the issue; if your
 analysis shapes the fix, we credit you in the pull request that lands it.
 
 MIT licensed.
+
+</details>

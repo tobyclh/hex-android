@@ -1,16 +1,29 @@
 # Android Qwen3-ASR experiment
 
-This is an independent ARM64 benchmark. Hex continues to use its existing
-on-device recognizers. The benchmark targets Android devices with dot product
-and i8mm support. Use a Linux x86-64 host with the Android NDK 27.0.12077973,
+The Android keyboard and the standalone benchmark share a mobile weight
+format. The keyboard [checks the exact model hash](jni/README.md) before
+import. The benchmark targets Android devices with dot product and I8MM
+support.
+
+## Prepare the mobile model
+
+Use a Linux x86-64 host with the Android NDK 27.0.12077973,
 CMake, Ninja, Python, PyTorch, numpy, safetensors, tqdm and llama.cpp gguf-py.
 
-Run build.sh from a fresh directory. It checks out the pinned upstream
+Run [build.sh](build.sh) from a fresh directory. It checks out the pinned upstream
 revision and its ggml submodule, patches the converter and runtime, and
 builds an Android CLI under pack/. With official Qwen3-ASR-1.7B weights
-in MODEL and llama.cpp gguf-py on PYTHONPATH, run
+in `MODEL` and llama.cpp gguf-py on `PYTHONPATH`, run
 
     python3 asr/scripts/convert_hf_to_gguf.py --input "$MODEL" --output pack/asr.gguf --type q4_0
+
+    sha256sum pack/asr.gguf
+
+Compare the result with the [pinned SHA-256](jni/README.md). Copy the
+matching file to your device and select it in **Dictation → Qwen3-ASR 1.7B**.
+The keyboard can use the file without the benchmark executable.
+
+## Standalone benchmark
 
 The experimental format keeps embeddings and eligible encoder matrices at
 Q8_0 and uses Q4_0 for decoder matrices. The reference used upstream Q4_1.

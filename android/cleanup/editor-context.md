@@ -2,6 +2,22 @@
 
 The Holiday keyboard asks the focused Chuchu or SchildiChat composer once when starting a single-language English Qwen recording. Passwords, translation, email and fields opting out of learning skip the request. The existing field-words preference still controls automatic surrounding-text extraction.
 
+## Choosing an integration
+
+For a static glossary, set the `ly.anoma.hex.DICTATION_TERMS` string array
+list on `EditorInfo.extras` when creating the input connection. Hex checks
+the first 32 entries. Each spelling must be 2–64 characters and use letters,
+digits, spaces or `.+#_-`. These extras are visible to the current keyboard.
+Use only non-sensitive terms. The user’s own vocabulary and the final token
+budget can further limit what reaches the model.
+
+For changing conversation context, see the [keyboard request](../app/src/main/java/ly/anoma/hex/keyboard/EditorContext.kt)
+and [response filtering](../app/src/main/java/ly/anoma/hex/speech/DictationContext.kt).
+The current package list is `com.jossephus.chuchu.kit` and `chat.schildi.revenge`.
+A third app requires extending that list and providing its own editor adapter.
+The demo adapters check for the Holiday keyboard (`ly.anoma.hex.holiday`).
+Never return private excerpts to an arbitrary caller.
+
 ## Editor contract
 
 1. Set the boolean `ly.anoma.hex.DICTATION_CONTEXT` in `EditorInfo.extras`. Only advertise from the specific text editor.
@@ -9,7 +25,17 @@ The Holiday keyboard asks the focused Chuchu or SchildiChat composer once when s
 3. Return result code 1 with ranked string array lists `terms` and `phrases`. Put the most useful spellings first. Send small plain excerpts only. Avoid credentials, links, code and message identifiers.
 4. Hex accepts the first reply before decoding and ignores later replies. A missing reply costs no recording time. Each recording has a new receiver and an independent selection.
 
-The keyboard sends terms first and adds whole words from the excerpts as space allows. It measures candidates with the loaded model's ordinary token vocabulary. The live target is 25 tokens, reserving about ten for excerpts. Existing vocabulary without editor context has a 90-token budget. A short, unfinished spoken clause can still supply a continuation after sealing a segment. The native replay guard of 512 tokens is separate from both limits. Unchanged prefixes can reuse the decoder cache.
+Hex considers up to 24 terms and three phrases from a dynamic reply. Rank
+project or room spellings before generic words. The prompt gives early slots
+to the top editor term, personal vocabulary and mixed letter/digit identifiers.
+The full filtered list remains available to Polished cleanup for resolving
+spoken model names even if they do not fit the speech prompt. For example,
+“X seventeen U” can match a supplied `X17U`. There is one narrower heuristic
+for “my X seventy U” in device-related phrases. It requires `X17U` in the
+current dictionary, gives a supplied `X70U` priority and leaves explicit
+digits alone. Use Verbatim for literal transcription.
+
+The keyboard sends terms first and adds whole words from the excerpts as space allows. It measures candidates with the loaded model's ordinary token vocabulary. The Qwen live target is 25 tokens, with ten reserved when excerpts are available. This is a latency tradeoff in the keyboard. Existing vocabulary without editor context has a 90-token budget. A short, unfinished spoken clause can still supply a continuation after sealing a segment. The native replay guard of 512 tokens is separate from both limits. Unchanged prefixes can reuse the decoder cache.
 
 The local cleanup tagger gets spellings only. Hints do not create global replacements. In a responding Chuchu Codex pane, the keyboard includes the host name after the highest-ranked term. English Polished also resolves split pronunciations of Chuchu in app-specific phrases and speech recognition discussions. This heuristic runs after user replacements, skips literal text, and leaves standalone numbers alone. The cleanup trace reports whether a repair occurred. Recording traces report term, excerpt and token counts and whether an editor reply was received, empty after filtering, or missing at the first decode. Normal test-build audio and transcript retention still applies, including words recognized from the recording.
 
