@@ -35,6 +35,39 @@ schema-3 ONNX cleanup tagger and Silero VAD v6.2. The Qwen ASR weights stay
 separate. Both new stages run locally, with no downloads on the keyboard.
 See [desktop cleanup and replay](tagger/README.md).
 
+## Regression checks
+
+From android/, run the suite with a local Chuchu checkout
+
+    bash cleanup/check-dictation.sh /absolute/path/to/chuchu/android
+
+It runs the optimized Hex tests, builds and verifies the APK, compiles
+the replay programs, runs the Python tests and uses Robolectric to connect
+Hex's production input adapter to Chuchu's real Android input connection.
+Without the path, it skips the terminal integration tests. No microphone
+or personal recordings are needed.
+
+| Failure to catch | Tests |
+| --- | --- |
+| Typing works but Backspace changes only the local mirror | HexChuchuTest and TerminalBackspaceTest |
+| Editing during dictation loses the suffix or repeats words | HexChuchuTest and LiveDraftTest |
+| Enter resends a draft, Ctrl+Backspace closes a tab, paste fails | HardwareEnterTest, WordEraseTest and ClipboardPasteShortcutTest |
+| A contraction duplicates its prefix | HardwareTypingTest and KeyboardAuditFixesTest |
+| A pause hides later speech, or progress waits on two decodes | QwenSessionTest |
+| Tool headings leak into hints or a project loses its glossary | CodexDictationTest, EditorContextTest and DictationContextTest |
+| An unhinted retry overwrites a timing row | PromptInspectorTest and test_latency.py |
+
+For performance, compare real keyboard traces on the same device and
+similar workloads. Choose acceptable limits for the comparison. For example
+
+    python3 cleanup/live_latency.py new/*.txt --baseline old/*.txt --max-regression-pct 10
+
+This measures the time from a queued snapshot to accepted composing text.
+The gap between two writes also includes pauses. The audio age uses the
+last decoded sample, which can be silence. None measures screen repaint.
+The [paired recording benchmark](asr-lab/jni/README.md#paired-recording-benchmark)
+measures recognition time and word error separately.
+
 ## Recording retention
 
 **Save test recordings and logs** is off by default. For diagnostics, enable it
