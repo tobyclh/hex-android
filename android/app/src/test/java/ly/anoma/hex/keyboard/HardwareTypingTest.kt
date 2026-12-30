@@ -144,9 +144,10 @@ class HardwareTypingTest {
                           initial: String = "", cursor: Int = initial.length) {
         val editor = ComposingEditor(initial, cursor)
         val surface = RecordingSurface()
+        val prefs = TypingPreferences(MemoryPrefs())
         val engine = KeyboardEngine(
             target = editor,
-            feedback = TypingPreferences(MemoryPrefs()),
+            feedback = prefs,
             layoutLanguage = { Spoken.English },
             typingLanguage = { "en" },
             loadDecoder = { SpatialDecoder(model) },
@@ -182,6 +183,42 @@ class HardwareTypingTest {
         h.type("becuase")
         h.engine.space()
         assertEquals("would because ", h.editor.text.toString())
+    }
+
+    @Test fun hardwareApostropheKeepsTheWholeContractionComposing() {
+        val h = Harness(initial = "It ")
+        h.type("doesn")
+        h.engine.quote('\'')
+        h.type("t")
+        assertEquals("It doesn't", h.editor.text.toString())
+        assertEquals(3, h.editor.composingStart)
+        h.engine.type(".")
+        assertEquals("It doesn't.", h.editor.text.toString())
+        assertEquals(-1, h.editor.composingStart)
+    }
+
+    @Test fun hardwareBackspaceAcrossApostropheAndRetype() {
+        val h = Harness()
+        h.type("Doesn")
+        h.engine.quote('\'')
+        assertEquals("Doesn'", h.editor.text.toString())
+        h.engine.hardwareBackspace()
+        assertEquals("Doesn", h.editor.text.toString())
+        h.engine.quote('\'')
+        h.type("t")
+        h.engine.space()
+        assertEquals("Doesn't ", h.editor.text.toString())
+    }
+
+    @Test fun smartApostropheKeepsComposingInsideContractions() {
+        val h = Harness()
+        h.prefs.smartQuotes = true
+        h.type("don")
+        h.engine.quote('\'')
+        assertEquals("don’", h.editor.composed.last())
+        h.type("t")
+        h.engine.space()
+        assertEquals("don’t ", h.editor.text.toString())
     }
 
     @Test fun aMarkEndsTheWordWithItsFixToo() {

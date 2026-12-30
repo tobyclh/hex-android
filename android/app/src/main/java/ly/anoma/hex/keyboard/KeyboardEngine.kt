@@ -1018,7 +1018,11 @@ internal class KeyboardEngine(
             val str = placed.toString()
             val start = if (expectedCaret >= 0) expectedCaret else minOf(selStart, selEnd)
             recordExpectedCaret(if (start >= 0) start + str.length else -1)
-            if (commitToTarget(str)) {
+            // A physical keyboard still owns the whole word. Committing only the
+            // apostrophe would end the span before the next letter replaces it.
+            val accepted = if (composing) composeToTarget(w.token + str, composingStart)
+                else commitToTarget(str)
+            if (accepted) {
                 w.apostrophe(str)
                 teacher?.untapped()
                 showSuggestions(w)
