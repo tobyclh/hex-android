@@ -5,6 +5,36 @@ import statistics
 import sys
 
 
+def timings(lines):
+    """Separate work per snapshot from the age of audio behind a draft."""
+    work, age = [], []
+    submitted = 0
+    end = None
+    last_length = 0
+    for line in lines:
+        if line.startswith("infer_start "):
+            fields = dict(part.split("=", 1) for part in line.split()[1:])
+            end = int(fields["end"])
+            submitted += end - int(fields["first"])
+        elif line.startswith("partial "):
+            _, start, done, length = line.split()
+            if end is not None:
+                work.append(float(done) - float(start))
+                # Replay only logs length. Same-length rewrites are invisible.
+                if int(length) and int(length) != last_length:
+                    age.append(float(done) - end / 16000)
+            if int(length):
+                last_length = int(length)
+            end = None
+    if work:
+        print(f"  {submitted / 16000:.1f}s submitted across all passes")
+    for name, samples in [("snapshot to draft", work), ("audio end to length change", age)]:
+        if len(samples) >= 2:
+            p90 = statistics.quantiles(samples, n=10, method="inclusive")[8]
+            print(f"  {name} (n={len(samples)}) median {statistics.median(samples):.2f}s, "
+                  f"p90 {p90:.2f}s, max {max(samples):.2f}s")
+
+
 def parse(path):
     lines = Path(path).read_text().splitlines()
     previews = []
@@ -23,6 +53,7 @@ def parse(path):
     delays = [done - start for start, done in previews]
     print(f"{Path(path).name}: {len(delays)} partials, first {previews[0][1]:.2f}s, "
           f"median decode {statistics.median(delays):.2f}s, stop lag {lag}s")
+    timings(lines)
     return duration, final
 
 

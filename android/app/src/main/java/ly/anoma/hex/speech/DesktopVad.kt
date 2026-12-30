@@ -8,7 +8,7 @@ import java.io.File
 internal object DesktopVad {
     private const val asset = "silero-vad-v6.2-F32.gguf"
     private var installed: String? = null
-    private external fun detect(path: String, pcm: ShortArray, first: Int): Int
+    external fun segments(path: String, pcm: ShortArray, first: Int): IntArray?
 
     @Synchronized private fun install(app: Context): String {
         installed?.let { return it }
@@ -27,9 +27,11 @@ internal object DesktopVad {
         return { pcm, first -> runCatching { checkSpeech(install(app), pcm, first) }.getOrNull() }
     }
 
-    fun checkSpeech(path: String, pcm: ShortArray, first: Int): Boolean? = when (detect(path, pcm, first)) {
-        0 -> false
-        1 -> true
-        else -> null
+    fun boundaries(context: Context): (ShortArray, Int) -> IntArray? {
+        val app = context.applicationContext
+        return { pcm, first -> runCatching { segments(install(app), pcm, first) }.getOrNull() }
     }
+
+    fun checkSpeech(path: String, pcm: ShortArray, first: Int): Boolean? =
+        segments(path, pcm, first)?.isNotEmpty()
 }

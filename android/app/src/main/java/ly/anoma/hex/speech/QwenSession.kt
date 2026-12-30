@@ -5,6 +5,7 @@ package ly.anoma.hex.speech
 internal class QwenSession @JvmOverloads constructor(private val fast: Boolean = false, private val decode: (ShortArray, Boolean) -> String?) {
     var trace: ((String) -> Unit)? = null
     var detector: ((ShortArray, Int) -> Boolean?)? = null
+    var boundaries: ((ShortArray, Int) -> IntArray?)? = null
     var hints: QwenHints? = null
     var confirmedSilence = false
         private set
@@ -12,6 +13,8 @@ internal class QwenSession @JvmOverloads constructor(private val fast: Boolean =
     private var checked = 0
     private var heard = false
     private var pass = 0
+    private var fragmentAt = -1
+    private var previewThrough = 0
 
     private fun infer(chunk: ShortArray, first: Int, partial: Boolean, kind: String): String? {
         val id = ++pass
@@ -50,6 +53,10 @@ internal class QwenSession @JvmOverloads constructor(private val fast: Boolean =
     private fun quietTail(pcm: ShortArray): Pair<Int, Int>? {
         val size = pcm.size - offset
         if (!heard || offset != detectedAt || size <= checked || size !in 3 * rate until block) return null
+        // After an early cut a syllable such as "as" can sound like a
+        // single letter in isolation. Give the next clause a chance to
+        // disambiguate it before committing that hypothesis permanently.
+        if (fragmentAt == offset && size < 5 * rate) return null
         val first = pcm.size - 5 * rate / 2
         if (detect(pcm, first, 0, "pause") != false) return null
         return first + contextSamples to pcm.size - contextSamples
@@ -73,6 +80,31 @@ internal class QwenSession @JvmOverloads constructor(private val fast: Boolean =
         return speech
     }
 
+    // The mic can be both quiet and noisy. A fixed volume threshold cannot
+    // distinguish a soft syllable from a breath. Ask Silero where speech
+    // actually ended, including gaps crossed while a previous decode was busy.
+    private fun phraseBoundary(pcm: ShortArray, stop: Int): Pair<Int, Int>? {
+        val find = boundaries ?: return null
+        val size = stop - offset
+        if (size < 4 * rate) return null
+        val start = System.nanoTime()
+        val spans = find(if (stop == pcm.size) pcm else pcm.copyOf(stop), offset)
+        if (spans == null) boundaries = null
+        var cut = 0
+        if (spans != null) {
+            for (i in 1 until spans.size step 2) {
+                val end = spans[i]
+                val next = spans.getOrNull(i + 1) ?: size
+                if (end < 3 * rate || next - end < rate / 2) continue
+                // Keep every sample. A long quiet tail is handled separately.
+                cut = offset + end + minOf((next - end) / 2, rate / 2)
+                break
+            }
+        }
+        trace?.invoke("boundary first=$offset end=$stop cut=$cut ns=${System.nanoTime() - start}")
+        return if (cut == 0) null else cut to cut
+    }
+
     fun update(pcm: ShortArray, final: Boolean): String? {
         if (pcm.size < offset) return null
         val previous = offset
@@ -83,10 +115,12 @@ internal class QwenSession @JvmOverloads constructor(private val fast: Boolean =
         var paused = false
         while (offset < pcm.size) {
             val gap = if (fast) null else pause(pcm, offset, minOf(pcm.size, offset + limit), floor)
+                ?: phraseBoundary(pcm, minOf(pcm.size, offset + limit))
                 ?: if (!final) quietTail(pcm) else null
             if (gap == null && pcm.size - offset < limit) break
             val end = gap?.first ?: boundary(pcm, offset, limit, if (fast) 2 else 4)
             val chunk = pcm.copyOfRange(offset, end)
+            val before = written.size
             if (audible(chunk, floor) && containsSpeech(chunk, complete = true)) {
                 val text = infer(chunk, offset, false, "seal")?.trim()
                 // A failed partial must not disable every later update. Leave the
@@ -102,9 +136,18 @@ internal class QwenSession @JvmOverloads constructor(private val fast: Boolean =
                     trace?.invoke("continuation chars=$added")
                 }
             }
-            if (gap != null) trace?.invoke("skip_silence first=$end end=${gap.second}")
+            if (gap != null && end < gap.second) trace?.invoke("skip_silence first=$end end=${gap.second}")
             offset = gap?.second ?: end
             paused = gap != null
+            // A busy decoder may cross several pauses between updates. Show
+            // progress after one new phrase instead of holding the editor for
+            // the whole backlog. Never move a displayed preview backwards.
+            if (!final && boundaries != null && written.size > before &&
+                end > previewThrough && pcm.size - offset >= 3 * rate) {
+                previewThrough = end
+                trace?.invoke("yield_phrase end=$end remaining=${pcm.size - offset}")
+                return written.joinToString(" ")
+            }
         }
         // A new partial may already be obsolete by the time this segment finishes.
         // Leave the tail for the next snapshot or for the final request.
@@ -127,7 +170,12 @@ internal class QwenSession @JvmOverloads constructor(private val fast: Boolean =
             return written.joinToString(" ").ifBlank { null }
         }
         val text = infer(tail, offset, !final, if (final) "final" else "preview")?.trim()
-        if (!text.isNullOrEmpty()) return (written + text).joinToString(" ")
+        if (!text.isNullOrEmpty()) {
+            if (!final) previewThrough = pcm.size
+            fragmentAt = if (boundaries != null && written.isNotEmpty() && text.count(Char::isLetterOrDigit) <= 2)
+                offset else -1
+            return (written + text).joinToString(" ")
+        }
         // A short trailing breath can pass the energy gate but yield no tokens.
         // Retry with the preceding phrase before falling back to the entire recording.
         if (!fast || !final || written.isEmpty()) return null

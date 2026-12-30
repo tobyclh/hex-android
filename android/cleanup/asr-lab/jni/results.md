@@ -213,3 +213,31 @@ ceiling from these shapes or this driver.
 The rebuilt lab library repeated the two-snapshot test in 13.38 s,
 with 1.71 s for the 87-column Q4 operations. The original direct kernel
 trial took 12.55 s against 31.90 s for the profiled generic version.
+
+## Qwen preview latency across pauses
+
+A 36.32 s recording played twice without resetting the session provided
+72.64 s of paced input. Each device ran the previous build (c042aea8)
+and the phrase boundary change once with the same hints, Qwen model and
+prose cleanup. The harness bypasses the microphone, keyboard and editor.
+X17U had cores 0–7 available. The Y700 background replay used cores 4–7.
+
+| Device and build | Audio submitted (s) | Snapshot to draft median / p90 / max (s) | First draft (s) | Stop lag (s) |
+| --- | ---: | ---: | ---: | ---: |
+| X17U previous | 340.6 | 1.43 / 2.17 / 3.81 | 2.04 | 0.013 |
+| X17U phrase boundaries | 245.9 | 0.74 / 1.12 / 2.14 | 2.04 | 0.021 |
+| Y700 previous | 147.6 | 5.52 / 9.08 / 18.69 | 10.38 | 5.772 |
+| Y700 phrase boundaries | 116.1 | 3.90 / 10.23 / 13.09 | 14.39 | 7.302 |
+
+Run `python3 compare_replays.py before.log after.log` on the paced logs.
+It reports differences in the final transcript with exit status 1.
+Snapshot time includes only updates that ran inference. To account for
+backlog, the script also measures from the last decoded sample to a change
+in draft length. That median fell from 1.47 to 0.79 s on the X17U.
+This proxy misses same-length revisions and includes any trailing silence.
+
+The X17U median snapshot time was 0.67 s in the first half and 0.88 s
+in the second. Punctuation varied between repetitions. The Y700 still
+fell behind, with a worse first draft and stop lag on this run. These
+results cover one sample with pauses. Uninterrupted speech still uses
+the longer fallback window.

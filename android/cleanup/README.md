@@ -123,8 +123,16 @@ Cancelling removes only the remaining active composition. Chuchu mirrors composi
 previews there stop updating beyond 960 UTF-16 units to avoid resetting its
 mirror. The final result can be longer. Fast live English checks every half
 second and splits near quiet points at 4–6 seconds. Qwen starts previews at 1.3 seconds and requests
-another after one second or when the decoder becomes free. Pauses of 1.2 seconds
-can seal a segment early. Continuous speech splits at 12–16 seconds. Other recognizers preview only their initial
+another after one second or when the decoder becomes free. Near-silence for
+1.2 seconds can seal a segment early. After four seconds, Hex also checks
+Silero speech timestamps for pauses of at least half a second starting at
+least three seconds into the segment. This catches pauses that passed while
+Qwen was decoding. Both sides of the split retain all audio. The recording
+trace logs the sample range, cut position (zero for no cut) and detector
+time in nanoseconds under `boundary`. When three or more seconds of audio
+remain after a new phrase, Hex can show that phrase before decoding the
+rest. Stop still processes the remaining audio. Continuous speech splits at
+12–16 seconds. Other recognizers preview only their initial
 four or eight seconds. Only one preview can be pending. Keyboard and Home stop
 after three minutes. Local semantic editing takes the baseline formatted transcript, with a 1024-token
 input ceiling including instructions and a 15 s generation budget checked between

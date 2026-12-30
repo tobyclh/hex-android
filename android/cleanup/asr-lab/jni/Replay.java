@@ -30,7 +30,7 @@ public class Replay {
     static void logBoundaries(QwenSession session) {
         kotlin.jvm.functions.Function1 log = entry -> {
             String event = (String) entry;
-            if (event.startsWith("continuation ") || event.startsWith("skip_") || event.startsWith("infer_start "))
+            if (event.startsWith("boundary ") || event.startsWith("continuation ") || event.startsWith("skip_") || event.startsWith("infer_start "))
                 System.out.println(event);
             return null;
         };
@@ -125,6 +125,7 @@ public class Replay {
             logBoundaries(s);
             System.load(new File("libhexenglish.so").getAbsolutePath());
             String detector = new File("silero-vad-v6.2-F32.gguf").getAbsolutePath();
+            s.setBoundaries((pcmBlock, first) -> DesktopVad.INSTANCE.segments(detector, pcmBlock, first));
             s.setDetector((pcmBlock, first) -> {
                 long start = System.nanoTime();
                 Boolean heard = DesktopVad.INSTANCE.checkSpeech(detector, pcmBlock, first);

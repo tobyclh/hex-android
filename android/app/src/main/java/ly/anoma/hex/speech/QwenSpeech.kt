@@ -67,6 +67,7 @@ internal object QwenSpeech {
             }.onFailure { profile.trace?.invoke("decode_error type=${it.javaClass.simpleName}") }.getOrNull()
         }.also {
             it.detector = DesktopVad.forRecording(context)
+            it.boundaries = DesktopVad.boundaries(context)
             if (QwenProse.enabled(options)) it.hints = hints
         }
     }

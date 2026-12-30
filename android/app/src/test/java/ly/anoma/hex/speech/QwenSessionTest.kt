@@ -4,6 +4,73 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class QwenSessionTest {
+    @Test fun speechIntervalsRecoverAPauseBetweenSnapshotsWithoutDroppingQuietWords() {
+        val rate = QwenSession.rate
+        val pcm = ShortArray(rate * 7) { if (it < rate * 3 + rate / 2) 45 else 60 }
+        val chunks = mutableListOf<ShortArray>()
+        val session = QwenSession { samples, partial ->
+            if (!partial) chunks.add(samples)
+            if (samples.first() == 45.toShort()) "First." else "Later."
+        }
+        session.detector = { _, _ -> true }
+        session.boundaries = { _, start ->
+            if (start == 0) intArrayOf(0, 3 * rate, 5 * rate, 7 * rate) else intArrayOf(0, 7 * rate - start)
+        }
+        assertEquals("First. Later.", session.update(pcm, true))
+        assertEquals(2, chunks.size)
+        assertArrayEquals(pcm, chunks[0] + chunks[1])
+    }
+
+    @Test fun laggingPreviewPublishesEachFinishedPhraseAndFinalDrainsTheRest() {
+        val rate = QwenSession.rate
+        val chunk = ShortArray(4 * rate) { 50 }
+        val audio = chunk + chunk + chunk
+        var calls = 0
+        val session = QwenSession { _, _ -> "part${++calls}" }
+        session.detector = { _, _ -> true }
+        session.boundaries = { _, first ->
+            if (first == 8 * rate) intArrayOf(0, 4 * rate)
+            else intArrayOf(0, 7 * rate / 2, 9 * rate / 2, 6 * rate)
+        }
+        assertEquals("part1", session.update(audio, false))
+        assertEquals(1, calls)
+        assertEquals("part1 part2 part3", session.update(audio, true))
+        assertEquals(3, calls)
+    }
+
+    @Test fun isolatedSyllableWaitsForResumedSpeechWithoutLosingTheFinal() {
+        val rate = QwenSession.rate
+        val session = QwenSession { chunk, _ ->
+            when (chunk.first().toInt()) {
+                200 -> "First."
+                else -> if (chunk.last().toInt() == 300) "As we continue." else "S."
+            }
+        }
+        val start = ShortArray(4 * rate) { 200 }
+        val fragment = start + ShortArray(rate / 2) { 90 } + ShortArray(3 * rate) { 40 }
+        session.detector = { pcm, first -> (first until pcm.size).any { pcm[it] > 60 } }
+        session.boundaries = { _, from ->
+            if (from == 0) intArrayOf(0, 7 * rate / 2, 9 * rate / 2, 5 * rate)
+            else intArrayOf(0, rate / 2)
+        }
+        assertEquals("First. S.", session.update(fragment.copyOf(6 * rate), false))
+        assertEquals("First. S.", session.update(fragment, false))
+        assertEquals("First. As we continue.", session.update(fragment + ShortArray(rate) { 300 }, true))
+    }
+
+    @Test fun shortHesitationAndUnavailableIntervalsKeepTheGrowingDraft() {
+        for (segments in listOf(null, intArrayOf(), intArrayOf(0, 56000, 60000, 80000))) {
+            val session = QwenSession { pcm, preview ->
+                assertTrue(preview)
+                assertEquals(80000, pcm.size)
+                "Quiet."
+            }
+            session.detector = { _, _ -> true }
+            session.boundaries = { _, _ -> segments }
+            assertEquals("Quiet.", session.update(ShortArray(80000) { 50 }, false))
+        }
+    }
+
     @Test fun quietSpeechGetsLiveAndFinalDecodesWithoutAnEnergySpike() {
         val audio = ShortArray(37120) { if (it % 2 == 0) 56 else -56 }
         val session = QwenSession { chunk, _ ->
