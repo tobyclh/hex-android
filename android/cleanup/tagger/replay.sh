@@ -14,9 +14,9 @@ kotlin=$(find "${GRADLE_USER_HOME:-$HOME/.gradle}/caches/modules-2/files-2.1/org
 mkdir -p "$out/cleanup-v3" "$out/classes"
 "$tools/apksigner" verify "$apk"
 javac --release 17 -cp "$classes:$kotlin:$android" -d "$out/classes" \
-    cleanup/tagger/ReplayProse.java cleanup/asr-lab/jni/Replay.java
+    cleanup/tagger/ReplayProse.java cleanup/asr-lab/jni/Replay.java cleanup/asr-lab/jni/CorpusReplay.java
 "$tools/d8" --min-api 31 --lib "$android" --classpath "$kotlin" --classpath "$classes" \
-    --output "$out/replay.jar" "$out/classes/ReplayProse.class" "$out/classes/Replay.class"
+    --output "$out/replay.jar" "$out/classes/ReplayProse.class" "$out/classes/Replay.class" "$out/classes/CorpusReplay.class"
 python3 - "$apk" "$out" <<'PY'
 from pathlib import Path
 import re

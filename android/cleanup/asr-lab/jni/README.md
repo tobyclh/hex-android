@@ -155,3 +155,53 @@ Set HEX_STAGES=1 with the new APK and replay jar to print per-call timing.
 The matching Downloads TXT and latency CSV also include mel, encoder,
 prefill and decoder milliseconds, reused prefix length, tokens and threads.
 Decoder time includes prefill. Stage fields are absent on failed requests.
+
+## Paired recording benchmark
+
+Use this to compare two fixed prompts on the same device and model.
+Run the Android checks first to build the optimized app and replay files.
+Keep the run directory outside the repository. It contains audio, names,
+recognizer output and prompt text. From android/ on the host, run
+
+    lab=cleanup/asr-lab/jni
+    python3 "$lab/prepare_corpus.py" "$RUN" \
+        --source phone "$PHONE_WAVS" --source tablet "$TABLET_WAVS" \
+        --short "$BASELINE_PROMPT" --long "$CANDIDATE_PROMPT"
+
+Each source directory contains mono 16 kHz signed 16-bit WAVs and optional
+matching TXT traces. Each prompt file contains one line of plain text.
+The script deduplicates PCM, shuffles with a reproducible seed and alternates
+the order within each pair. Keep the same manifest for future comparisons.
+
+Copy the contents of app/build/prose-replay and RUN/input into the same
+private directory on the Android device. Use a verified local model readable
+by the replay process. Run in that directory
+
+    umask 077
+    chmod 400 app-code.jar replay.jar
+    CLASSPATH=replay.jar:app-code.jar /system/bin/app_process /system/bin \
+        CorpusReplay "$MODEL" jobs >results.tsv 2>timing.log
+
+Collect results.tsv into RUN. The model loads once. Each row starts a new
+recording with a fresh cache and processes the complete input through
+QwenSession and default Polished cleanup. This isolates prompt cost.
+The app's live snapshots, editor delivery, vocabulary-aware replacements,
+continuation changes and echo retries are outside this measurement.
+
+For accuracy, listen to each clip and put its near-verbatim reference in
+RUN/references.json, keyed by the PCM filename in meta.json. Use an empty
+string for confirmed silence and null to exclude unintelligible audio.
+The optional --reviewed argument accepts older editorial JSONL references.
+Scores against logged drafts and edited prose are comparisons only.
+Use raw output for speech recognition error, since cleanup can correctly
+remove hesitations that appear in the listening reference.
+
+    python3 "$lab/corpus_report.py" "$RUN"
+    python3 "$lab/corpus_report.py" "$RUN" --json > "$RUN/summary.json"
+
+RTF divides recognition time by audio duration. Lower is faster. The
+speed comparison uses clips with two successful results. Error scoring
+includes missed speech and insertions on silence. To fail a regression
+check, supply --max-rtf-increase-pct and/or --max-wer-increase-pp with
+the acceptable increase for the candidate. These checks require complete
+pairs. Keep a separate live timing comparison for the keyboard.
