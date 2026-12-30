@@ -10,6 +10,7 @@ All deltas are long minus short. A final line still being written is ignored.
 """
 import argparse
 import json
+import math
 import re
 import statistics
 import unicodedata
@@ -261,6 +262,8 @@ def regressions(data, rtf_pct=None, wer_points=None):
     """Optional gates for a complete corpus. Compare long to short."""
     if rtf_pct is None and wer_points is None:
         return []
+    if any(v is not None and (not math.isfinite(v) or v < 0) for v in (rtf_pct, wer_points)):
+        return ["thresholds must be finite and nonnegative"]
     if not data["expected_jobs"] or data["unfinished_line"] or data["completed_jobs"] != data["expected_jobs"]:
         return ["incomplete paired run"]
     group = data["groups"]["all"]
@@ -279,6 +282,12 @@ def regressions(data, rtf_pct=None, wer_points=None):
             errors.append("no listening reference words")
         elif rates[1] > rates[0] + wer_points / 100:
             errors.append("long prompt exceeded word error budget")
+        if refs:
+            baseline, candidate = (refs[mode]["raw"] for mode in PROMPTS)
+            if candidate["speech"]["missing"] > baseline["speech"]["missing"]:
+                errors.append("more speech clips returned no words")
+            if candidate["silence"]["with_text"] > baseline["silence"]["with_text"]:
+                errors.append("more silent clips returned words")
     return errors
 
 

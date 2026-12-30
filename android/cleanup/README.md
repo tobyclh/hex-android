@@ -62,6 +62,9 @@ similar workloads. Choose acceptable limits for the comparison. For example
 
     python3 cleanup/live_latency.py new/*.txt --baseline old/*.txt --max-regression-pct 10
 
+Add `--phase late` to check just the final third of each capture. This
+catches slowdowns that only occur in long dictations. The comparison
+requires timing samples in the selected phase for both sets of traces.
 This measures the time from a queued snapshot to accepted composing text.
 The gap between two writes also includes pauses. The audio age uses the
 last decoded sample, which can be silence. None measures screen repaint.
@@ -169,7 +172,8 @@ Qwen was decoding. Both sides of the split retain all audio. The recording
 trace logs the sample range, cut position (zero for no cut) and detector
 time in nanoseconds under `boundary`. When three or more seconds of audio
 remain after a new phrase, Hex can show that phrase before decoding the
-rest. Stop still processes the remaining audio. Continuous speech splits at
+rest. If recognition has already taken a second, 1.25 seconds of
+remaining audio is enough. Stop still processes the remaining audio. Continuous speech splits at
 12–16 seconds. Other recognizers preview only their initial
 four or eight seconds. Only one preview can be pending. Keyboard and Home stop
 after three minutes. Local semantic editing takes the baseline formatted transcript, with a 1024-token
@@ -181,8 +185,8 @@ the baseline while still at the insertion point. Undo again removes the dictatio
 On a terminal, review in a draft editor before sending.
 
 Editors can set EditorInfo.extras string array list ly.anoma.hex.DICTATION_TERMS
-for up to 32 hints at dictation start. No app-side adapters, room indexing,
-synchronization or external speech service are included here.
+for up to 32 hints at dictation start. For changing context in Chuchu and Matrix, see the
+[editor contract](editor-context.md).
 
 ## Compare recordings
 

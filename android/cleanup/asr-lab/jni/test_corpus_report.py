@@ -103,6 +103,18 @@ class CorpusReportTest(unittest.TestCase):
         self.assertEqual(scores["short"]["raw"]["normalized_wer"], 0)
         self.assertNotIn("Test GPU", json.dumps(scores))
 
+    def test_word_budget_cannot_mask_silence_or_dropped_speech_regressions(self):
+        (self.root / "references.json").write_text(json.dumps({"a": "Hello", "b": ""}))
+        self.results.write_text(row(1, "a", "short", raw="Many many wrong words") +
+                                row(2, "a", "long", raw="", status="empty") +
+                                row(3, "b", "long", 3, raw="Hello") +
+                                row(4, "b", "short", 3, raw="", status="silence"))
+        data = report(self.root)
+        self.assertEqual(regressions(data, wer_points=0),
+                         ["more speech clips returned no words", "more silent clips returned words"])
+        for invalid in [-1, float("nan"), float("inf")]:
+            self.assertTrue(regressions(data, rtf_pct=invalid))
+
     def test_regression_gates_require_complete_pairs_and_listening_references(self):
         self.results.write_text(row(1, "a", "short"))
         self.assertTrue(regressions(report(self.root), rtf_pct=10))

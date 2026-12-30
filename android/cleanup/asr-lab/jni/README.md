@@ -204,4 +204,6 @@ speed comparison uses clips with two successful results. Error scoring
 includes missed speech and insertions on silence. To fail a regression
 check, supply --max-rtf-increase-pct and/or --max-wer-increase-pp with
 the acceptable increase for the candidate. These checks require complete
-pairs. Keep a separate live timing comparison for the keyboard.
+pairs. A word error limit also rejects increases in either missing speech
+clips or silent clips with invented words, even if overall WER improves.
+Keep a separate live timing comparison for the keyboard.

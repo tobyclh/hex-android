@@ -142,6 +142,8 @@ def main(argv=None):
     parser.add_argument("files", type=Path, nargs="+")
     parser.add_argument("--baseline", type=Path, nargs="+")
     parser.add_argument("--metric", choices=METRICS, default="snapshot", help="p90 to compare or gate")
+    parser.add_argument("--phase", choices=("all", *PHASES), default="all",
+                        help="Limit p90 checks to this third of each capture")
     parser.add_argument("--max-p90-ms", type=float)
     parser.add_argument("--max-regression-pct", type=float)
     parser.add_argument("--json", action="store_true")
@@ -168,14 +170,14 @@ def main(argv=None):
                     print(f"{phase:7} {name:10} {row['n']:6} {row['median']:9.2f} {row['p90']:9.2f}"
                           f" {row['maximum']:9.2f} {row['total']:9.2f}")
             print("Decoder includes prefill and generation. Native includes all inference stages.")
-    if any(args.metric not in data["all"] for data in reports.values()):
-        parser.error(f"no {args.metric} samples in a requested group")
-    value = reports["candidate"]["all"][args.metric]["p90"]
+    if any(args.metric not in data[args.phase] for data in reports.values()):
+        parser.error(f"no {args.phase} {args.metric} samples in a requested group")
+    value = reports["candidate"][args.phase][args.metric]["p90"]
     failed = args.max_p90_ms is not None and value > args.max_p90_ms
     if args.baseline:
-        old = reports["baseline"]["all"][args.metric]["p90"]
+        old = reports["baseline"][args.phase][args.metric]["p90"]
         if not args.json:
-            print(f"{args.metric} p90 change {value - old:+.3f} ms")
+            print(f"{args.phase} {args.metric} p90 change {value - old:+.3f} ms")
         if args.max_regression_pct is not None:
             failed |= value > old * (1 + args.max_regression_pct / 100)
     return int(failed)

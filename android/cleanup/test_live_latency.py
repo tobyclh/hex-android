@@ -70,6 +70,18 @@ class LiveLatencyTest(unittest.TestCase):
         self.assertFalse(any(name in {"age", "generation", "gap"} for _, name, _ in rows))
         self.assertIn(("early", "snapshot", 1), rows)
 
+    def test_late_regression_is_not_hidden_by_fast_early_updates(self):
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()):
+            path = Path(directory) / "trace"
+            path.write_text(TRACE)
+            args = [str(path), "--max-p90-ms", "44"]
+            self.assertEqual(main(args), 0)
+            self.assertEqual(main(args + ["--phase", "late"]), 1)
+            path.write_text(TRACE.replace("8147000000 compose accepted=true", "8147000000 compose accepted=false"))
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                main(args + ["--phase", "late"])
+            self.assertEqual(error.exception.code, 2)
+
     def test_multiple_files_never_cross_recordings_and_thresholds_fail_closed(self):
         with tempfile.TemporaryDirectory() as directory:
             first = Path(directory) / "private-one"
