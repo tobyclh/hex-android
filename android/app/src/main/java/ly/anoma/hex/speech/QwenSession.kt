@@ -12,7 +12,8 @@ internal class QwenSession @JvmOverloads constructor(private val fast: Boolean =
     private var detectedAt = -1
     private var checked = 0
     private var heard = false
-    private var pass = 0
+    var pass = 0
+        private set
     private var fragmentAt = -1
     private var previewThrough = 0
     internal var nowNanos: () -> Long = System::nanoTime

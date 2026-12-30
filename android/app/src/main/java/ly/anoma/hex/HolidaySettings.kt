@@ -110,7 +110,7 @@ internal fun RecordingSettings() {
         prefs.registerOnSharedPreferenceChangeListener(listener)
         onDispose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
     }
-    Toggle("Save test recordings and logs", "Every dictation, even if cancelled, saves audio, recognized words and timing in Downloads/Hex Recordings. Delete WAV and TXT files in My Files. About 1.9 MB/min.",
+    Toggle("Save test recordings and logs", "Every dictation, even if cancelled, saves audio, words, exact prompts (including chat excerpts) and timing in Downloads/Hex Recordings. Delete WAV and TXT files in My Files. About 1.9 MB/min.",
         save, noteLines = 6) {
         save = it
         prefs.edit().putBoolean("saveRecordings", it).apply()
@@ -142,7 +142,7 @@ private fun PromptDetails() {
                     mod = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
             }
         }
-        Entry("Clear prompt", "Kept in memory for up to 10 minutes or until the next Qwen keyboard recording.",
+        Entry("Clear prompt", "Clears the 10-minute inspector. Existing prompt logs in Downloads remain.",
             value = "Clear", action = { QwenSpeech.inspector.clear(current.job) }, noteLines = 4)
     }
 }

@@ -80,7 +80,7 @@ cover late replies, ranking and the prompt budget.
 
 **Privacy.** Room excerpts may appear on screen while sharing. The prompt
 inspector keeps the last recording’s hints in memory for up to ten minutes.
-[Saving audio, transcripts and timing logs](android/cleanup/README.md#recording-retention)
+[Saving audio, transcripts, exact prompts and timing logs](android/cleanup/README.md#recording-retention)
 to Downloads is opt-in. Those files survive uninstall.
 
 ## What still needs work

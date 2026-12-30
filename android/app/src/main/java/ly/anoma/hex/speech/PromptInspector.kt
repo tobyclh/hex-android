@@ -3,8 +3,32 @@ package ly.anoma.hex.speech
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
-/** The keyboard and settings share one process. Never serialize this into preferences,
- * saved activity state, recording logs or diagnostic reports. */
+// One per recording. Packing, the inspector and diagnostics all ask about
+// the same hint bytes. Avoid repeating the JNI tokenizer on every preview.
+internal class PromptTokenCount(private val count: (ByteArray) -> Int) : (ByteArray) -> Int {
+    private var previous: ByteArray? = null
+    private var tokens = 0
+
+    override fun invoke(bytes: ByteArray): Int {
+        if (bytes.isEmpty()) return 0
+        if (!bytes.contentEquals(previous)) {
+            tokens = count(bytes)
+            previous = bytes
+        }
+        return tokens
+    }
+}
+
+// Only the optional recording writer receives this event. Include repeated
+// calls and the empty prompt of a retry, even if the inspector was cleared.
+internal fun promptEvent(pass: Int, preview: Boolean, bytes: ByteArray, attempt: Int = 1,
+                         count: (ByteArray) -> Int): String {
+    val tokens = if (bytes.isEmpty()) 0 else count(bytes)
+    val retry = if (attempt == 1) "" else " attempt=$attempt"
+    return "prompt pass=$pass$retry preview=$preview tokens=$tokens text=" + bytes.decodeToString()
+}
+
+/** In-memory inspector shared by the keyboard and settings. */
 internal class PromptInspector {
     class Pass(val number: Int, val text: String, val tokens: Int)
     class Recording(val job: Long, val source: String, val started: Long, val passes: List<Pass>)

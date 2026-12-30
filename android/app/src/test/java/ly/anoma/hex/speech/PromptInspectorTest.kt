@@ -4,6 +4,24 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PromptInspectorTest {
+    @Test fun inspectorAndTraceShareTokenCountAcrossPassesAndUnhintedRetries() {
+        val inspector = PromptInspector()
+        inspector.begin(7, "Chuchu")
+        var calls = 0
+        val count = PromptTokenCount { calls++; it.size }
+        val prompt = "Qwen".toByteArray()
+        inspector.record(7, 1, prompt, count)
+        assertEquals("prompt pass=1 preview=false tokens=4 text=Qwen", promptEvent(1, false, prompt, 1, count))
+        val empty = byteArrayOf()
+        inspector.record(7, 1, empty, count)
+        assertEquals("prompt pass=1 attempt=2 preview=false tokens=0 text=", promptEvent(1, false, empty, 2, count))
+        inspector.record(7, 2, prompt.copyOf(), count)
+        assertEquals(listOf(1, 1, 2), inspector.latest.value!!.passes.map { it.number })
+        assertEquals(1, calls)
+        assertEquals(6, count("Vulkan".toByteArray()))
+        assertEquals(2, calls)
+    }
+
     @Test fun waveformDistinguishesPendingAndEmptyFromOtherJobs() {
         val inspector = PromptInspector()
         inspector.begin(2, "Matrix")

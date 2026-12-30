@@ -38,31 +38,41 @@ internal object QwenSpeech {
             options.translate || options.spoken != DictationLanguage.English || options.languages.size != 1 ||
             !enabled(context) || !model(context).isFile) return null
         val path = model(context).absolutePath.toByteArray()
-        val hints = QwenHints(options.recognitionHints.filter { it.length in 2..64 && '<' !in it && '\n' !in it }
-            .distinct().take(24).joinToString(", "), options.dictationContext, QwenNative::countTokens) { profile.trace?.invoke(it) }
+        val count = PromptTokenCount(QwenNative::countTokens)
+        val vocabulary = options.recognitionHints.filter { it.length in 2..64 && '<' !in it && '\n' !in it }
+            .distinct().take(24).joinToString(", ")
+        val hints = QwenHints(vocabulary, options.dictationContext, count) { profile.trace?.invoke(it) }
         val inspect = place == DictationPlace.Keyboard
         if (inspect) {
             inspector.begin(job, options.dictationContext?.source ?: "Keyboard")
             idle.schedule({ inspector.clear(job) }, 10, TimeUnit.MINUTES)
         }
-        var pass = 0
-        return QwenSession { pcm, preview ->
+        lateinit var session: QwenSession
+        session = QwenSession { pcm, preview ->
             if (cancelled()) null else runCatching {
                 using(path) {
-                    if (cancelled()) null else profile.measure(pcm.size, stopped) {
-                        fun decode(prompt: ByteArray): String? {
-                            pass++
-                            if (inspect) inspector.record(job, pass, prompt, QwenNative::countTokens)
-                            return QwenNative.decode(pcm, prompt, if (preview) -job else job)
+                    if (cancelled()) return@using null
+                    val pass = session.pass
+                    // An unhinted retry belongs to the same sample range and
+                    // logical pass. Measure each native call independently.
+                    fun decode(prompt: ByteArray, attempt: Int): String? {
+                        if (inspect) inspector.record(job, pass, prompt, count)
+                        profile.trace?.invoke(promptEvent(pass, preview, prompt, attempt, count))
+                        val decoded = profile.measure(pcm.size, stopped) {
+                            QwenNative.decode(pcm, prompt, if (preview) -job else job)
                                 ?.decodeToString(throwOnInvalidSequence = true)?.trim()
                         }
-                        val text = decode(hints.bytes)
-                        if (text != null && hints.echoesPrompt(text, pcm.size)) {
-                            profile.trace?.invoke("prompt_echo pass=$pass preview=$preview")
-                            // Let the next partial bring more audio. A seal must make progress.
-                            if (preview || cancelled()) null else decode(byteArrayOf())
-                        } else text
-                    }.also { profile.trace?.let { emit -> QwenNative.stages()?.let(emit) } }
+                        profile.trace?.let { emit ->
+                            QwenNative.stages()?.let { emit("$it pass=$pass attempt=$attempt") }
+                        }
+                        return decoded
+                    }
+                    val text = decode(hints.bytes, 1)
+                    if (text != null && hints.echoesPrompt(text, pcm.size)) {
+                        profile.trace?.invoke("prompt_echo pass=$pass preview=$preview")
+                        // Let the next partial bring more audio. A seal must make progress.
+                        if (preview || cancelled()) null else decode(byteArrayOf(), 2)
+                    } else text
                 }
             }.onFailure { profile.trace?.invoke("decode_error type=${it.javaClass.simpleName}") }.getOrNull()
         }.also {
@@ -70,6 +80,7 @@ internal object QwenSpeech {
             it.boundaries = DesktopVad.boundaries(context)
             if (QwenProse.enabled(options)) it.hints = hints
         }
+        return session
     }
 
     fun warm(context: Context) = using(model(context).absolutePath.toByteArray()) { true } == true

@@ -14,7 +14,7 @@ import java.util.Locale
 import java.util.concurrent.Executors
 import ly.anoma.hex.BuildConfig
 
-/** The same 16 kHz mono PCM fed to ASR, including pauses. Never save recognizer context or text. */
+/** The same 16 kHz mono PCM fed to ASR, including pauses. The WAV contains audio only. */
 internal fun writeRecording(out: OutputStream, pcm: ShortArray, count: Int) {
     require(count in 1..pcm.size)
     val bytes = count * 2
@@ -54,7 +54,7 @@ internal object DebugRecordings {
 }
 
 /** One trace per capture. Only the writer thread touches MediaStore and file handles.
- * Log only recognizer output and status, never editor contents, vocabulary or credentials. */
+ * Opt-in traces include the exact Qwen hints, audio ranges and recognized words. */
 internal class RecordingLog(private val app: Context, private val stem: String) {
     private val start = System.nanoTime()
     private var log: OutputStream? = null

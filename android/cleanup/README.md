@@ -49,6 +49,11 @@ Files are shared storage, survive app removal, and contain all captured
 speech including pauses. Allow about 1.9 MB per minute. Delete them in
 the system file manager. Turning this off affects future recordings.
 The matching TXT includes recognized words, CPU eligibility, errors and timing.
+For Qwen it also includes the exact hint text used on each decode, including
+room excerpts or terms from the editor. Each `prompt` record includes the
+request, logical pass, preview flag, token count and text. An unhinted
+retry has `attempt=2` and zero tokens. Inspect these files locally. Clearing
+the prompt inspector leaves these files in Downloads.
 Production release does not enable the recording writer.
 
 Run `python3 cleanup/latency.py "Hex-….txt" > passes.csv` from android/.

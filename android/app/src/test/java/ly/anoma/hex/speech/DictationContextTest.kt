@@ -4,6 +4,14 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class DictationContextTest {
+    @Test fun recordingTraceIncludesEveryPromptAndUnhintedRetry() {
+        val prompt = "Qwen, Vulkan".toByteArray()
+        for (pass in 1..2) assertEquals("prompt pass=$pass preview=true tokens=4 text=Qwen, Vulkan",
+            promptEvent(pass, true, prompt) { 4 })
+        assertEquals("prompt pass=3 preview=false tokens=0 text=",
+            promptEvent(3, false, byteArrayOf()) { error("no hints") })
+    }
+
     @Test fun freezeOnFirstPreviewAndIgnoreLateOrDuplicateReplies() {
         val first = DictationContext()
         val hints = QwenHints("", first)
