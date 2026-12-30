@@ -25,6 +25,19 @@ class TerminalProseTest {
             listOf(WordReplacement("two two", "MyApp")))).contains("MyApp"))
     }
 
+    @Test fun splitDeviceNamesUseTheWholeDictionaryEvenOutsideThePrompt() {
+        val raw = "It is slow on my X Seventy U."
+        assertTrue(render(raw).contains("X17U"))
+        assertTrue(render("Try X seventeen U.").contains("X17U"))
+        assertTrue(render("Try X 17 U.").contains("X17U"))
+        assertFalse(render("Type exactly my X Seventy U.").contains("X17U"))
+        assertFalse(render("The value is X seventy U.").contains("X17U"))
+        assertFalse(render("Try my X 70 U.").contains("X17U"))
+        assertTrue(render(raw, options.copy(dictationContext = null)).contains("X Seventy U."))
+        assertTrue(render(raw, options.copy(vocabulary = listOf("X70U"))).contains("X70U"))
+        assertTrue(render("On my S ten U.", options.copy(vocabulary = listOf("S10U"))).contains("S10U"))
+    }
+
     @Test fun protectLiteralNumericAndUnrelatedUses() {
         for (sample in listOf("Two two.", "Open two two files in the train.", "Type exactly open two two.",
             "Install two two point five.", "Open two two three.", "Switch to two two for the score.",

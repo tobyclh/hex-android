@@ -217,7 +217,12 @@ internal class QwenHints @JvmOverloads constructor(
             used = tokens
             return true
         }
-        val terms = (snapshot?.terms.orEmpty() + vocabulary.split(", ")).filter { it.isNotBlank() }
+        // A long editor list used to crowd out every user spelling. Keep the
+        // top app hint, make room for personal terms, and surface model IDs.
+        val supplied = snapshot?.terms.orEmpty()
+        val personal = vocabulary.split(", ").filter { it.isNotBlank() }
+        val ids = supplied.filter { it.any(Char::isDigit) && it.any(Char::isUpperCase) }
+        val terms = (supplied.take(1) + personal.take(2) + ids.take(2) + supplied + personal)
             .distinctBy { it.lowercase() }
         val reserved = if (phrases.isEmpty()) limit else 15
         var accepted = 0

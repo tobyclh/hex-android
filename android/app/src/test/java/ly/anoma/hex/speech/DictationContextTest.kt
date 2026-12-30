@@ -31,6 +31,13 @@ class DictationContextTest {
         assertTrue(logs.none { "private" in it })
     }
 
+    @Test fun editorDoesNotCrowdOutPersonalTermsOrDeviceModels() {
+        val mailbox = DictationContext()
+        mailbox.offer(listOf("Hex", "Android", "Matrix", "Herdr", "X17U"), listOf("New project"))
+        val packed = QwenHints("Ari", mailbox).bytes.decodeToString()
+        assertTrue(packed, packed.startsWith("Hex, Ari, X17U"))
+    }
+
     @Test fun keepWholeTermsBeforeExcerptsAndBoundCost() {
         val mailbox = DictationContext()
         mailbox.offer(listOf("x".repeat(30), "babe", "Miso"), listOf("Hello there my friend"))

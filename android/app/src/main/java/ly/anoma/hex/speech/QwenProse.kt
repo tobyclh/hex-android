@@ -15,6 +15,31 @@ internal class QwenProse(
     private val fields by lazy {
         (options.dictationContext?.freeze()?.terms.orEmpty() + options.fieldHints).distinct().joinToString("\n")
     }
+    private val models by lazy {
+        (options.vocabulary + options.dictationContext?.freeze()?.terms.orEmpty())
+            .filter { modelId.matches(it) }.associateBy { it.uppercase() }
+    }
+
+    // Only a spelling actually supplied for this recording may resolve a
+    // split model name. Preserve literal numbers and conflicting identifiers.
+    private fun modelNames(text: String): String {
+        if (models.isEmpty()) return text
+        return spokenId.replace(text) { match ->
+            val (letter, number, suffix) = match.destructured
+            val digits = SpokenNumbers.digits(number.lowercase())
+            fun lookup(n: String) = models["$letter$n$suffix".uppercase()]
+            val exact = lookup(digits)
+            val before = text.substring(maxOf(0, match.range.first - 20), match.range.first)
+            when {
+                exact != null -> exact
+                number.equals("seventy", true) && letter.equals("X", true) &&
+                    suffix.equals("U", true) && devicePhrase.containsMatchIn(before) ->
+                    lookup("17") ?: match.value
+                else -> match.value
+            }
+        }
+    }
+
     private val cached = linkedMapOf<String, String>()
 
     fun format(raw: String, cuts: Set<Int>, trace: ((String) -> Unit)? = null): String {
@@ -32,7 +57,7 @@ internal class QwenProse(
             val pieces = ArrayList<String>()
             // A correction can straddle the sentence that starts the next
             // cache block. Resolve explicit cues before making those cuts.
-            val resolved = options.dictationContext?.resolveAppName(spoken) ?: spoken
+            val resolved = modelNames(options.dictationContext?.resolveAppName(spoken) ?: spoken)
             if (resolved != spoken) repairs++
             for (piece in blocks(EnglishProse.repair(resolved))) {
                 val previous = cached[piece]
@@ -69,6 +94,9 @@ internal class QwenProse(
     }
 
     companion object {
+        private val modelId = Regex("""[A-Z][0-9]{2,3}[A-Z]""")
+        private val spokenId = Regex("""(?i)(?<![\w./-])([a-z])[ -]*([0-9]{2,3}|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)[ -]*([a-z])(?=$|[ ,.!?])""")
+        private val devicePhrase = Regex("""(?i)\b(?:my|your|the|on|using|with) +$""")
         fun enabled(options: SpeechOptions) = options.clean && !options.translate &&
             options.style == Style.Polished && options.spoken == DictationLanguage.English
 
